@@ -1,0 +1,234 @@
+"""
+main.py — orchestrates one run:
+  scrape website -> for each new item -> build caption -> make video ->
+  post to Facebook (video + link) and Instagram (video) -> remember it.
+
+Usage:
+  python main.py            # process new items once (use with cron)
+  python main.py --loop     # keep running, post daily at schedule.post_times (IST)
+"""
+import os
+import time
+from pathlib import Path
+
+import yaml
+from dotenv import load_dotenv
+
+import scraper
+import quotes
+import video_maker
+import reel_maker
+import backgrounds
+import seo_caption
+import publishers
+import store
+
+BASE = Path(__file__).resolve().parent
+FAILURES = []  # filled during a run; main() exits with an error code so cloud runs show ❌
+load_dotenv(BASE / ".env")
+
+
+def load_config():
+    with open(BASE / "config.yaml") as f:
+        cfg = yaml.safe_load(f)
+    cfg["_env"] = {
+        "FB_PAGE_ID": os.getenv("FB_PAGE_ID"),
+        "FB_PAGE_ACCESS_TOKEN": os.getenv("FB_PAGE_ACCESS_TOKEN"),
+        "IG_USER_ID": os.getenv("IG_USER_ID"),
+        "IG_ACCESS_TOKEN": os.getenv("IG_ACCESS_TOKEN"),
+    }
+    return cfg
+
+
+def build_caption(item, cfg):
+    mode = cfg["source"].get("mode", "rss")
+    if mode == "quotes":
+        attr = cfg["source"].get("quotes", {}).get("attribution", "")
+        cap = f'"{item["title"]}"\n— {item["excerpt"]}'
+        if cfg["content"].get("hashtags"):
+            cap += f'\n\n{cfg["content"]["hashtags"]}'
+        if attr:
+            cap += f"\n\n{attr}"
+        return cap.strip()
+    tpl = cfg["content"].get(
+        "caption_template", "{title}\n\n{excerpt}\n\n{hashtags}\n{link}")
+    return tpl.format(
+        title=item["title"],
+        excerpt=item["excerpt"],
+        hashtags=cfg["content"].get("hashtags", ""),
+        link=item["link"],
+    ).strip()
+
+
+def run_once(cfg):
+    env = cfg["_env"]
+    content = cfg["content"]
+    need = ["FB_PAGE_ID", "FB_PAGE_ACCESS_TOKEN"] if (content.get("fb_post_video") or content.get("fb_post_link")) else []
+    if content.get("ig_post_video"):
+        need += ["IG_USER_ID", "IG_ACCESS_TOKEN"]
+    missing = [k for k in need if not env.get(k)]
+    if missing:
+        raise SystemExit(f"Missing env values: {missing}. Fill in .env (see README).")
+
+    db = store.PostedStore(cfg["storage"]["posted_db"])
+    content = cfg["content"]
+    mode = cfg["source"].get("mode", "rss")
+    if mode == "quotes":
+        items = quotes.get_items(cfg, seen=db.posted_ids())   # never a repeated quote
+    else:
+        items = scraper.get_items(cfg)
+    print(f"Found {len(items)} item(s) on source.")
+
+    posted_count = 0
+    for item in items:
+        if db.has(item["id"]):
+            print(f"  skip (already posted): {item['title'][:50]}")
+            continue
+
+        print(f"-> New item: {item['title'][:60]}")
+        caption = build_caption(item, cfg)
+        local_img = None
+        if item.get("image"):
+            try:
+                local_img = scraper.download_image(item["image"], cfg["storage"]["downloads"])
+            except Exception as e:
+                print(f"   image download failed: {e}")
+
+        # If there's no image, the quote/author text becomes the card
+        subtitle = item["excerpt"] if not local_img else ""
+
+        # ---------- Quotes mode: one vertical Reel used for FB + IG ----------
+        if mode == "quotes" and cfg.get("reel", {}).get("enabled", True):
+            try:
+                bg, credit, bg_key, bg_desc = backgrounds.get_background(cfg, db)  # never a repeated clip
+                reel, dur = reel_maker.make_reel(item["title"], item["excerpt"], bg,
+                                                 "downloads/reel.mp4", cfg.get("reel", {}))
+                print(f"   [reel] built {dur:.1f}s video")
+                # SEO caption + 5 hashtags related to the quote AND the background scene
+                caption, tags = seo_caption.build_caption(
+                    item["title"], item["excerpt"], bg_desc, [credit], cfg)
+                print(f"   [caption] hashtags: {' '.join(tags)}")
+            except Exception as e:
+                print(f"   [reel] failed, skipping item: {e}")
+                FAILURES.append(f"reel: {e}")
+                continue
+            ok_any = False
+            if content.get("fb_post_video"):
+                try:
+                    if content.get("fb_as_reel", True):
+                        try:
+                            res = publishers.fb_post_reel(env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"],
+                                                          reel, caption)
+                            print(f"   [FB] Reel published (id {res.get('id')})")
+                        except Exception as e:
+                            print(f"   [FB] Reel upload failed ({e}); posting as normal video instead")
+                            res = publishers.fb_post_video(env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"],
+                                                           reel, item["title"][:90], caption)
+                            print(f"   [FB] video posted (id {res.get('id')})")
+                    else:
+                        res = publishers.fb_post_video(env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"],
+                                                       reel, item["title"][:90], caption)
+                        print(f"   [FB] video posted (id {res.get('id')})")
+                    ok_any = True
+                except Exception as e:
+                    print(f"   [FB] video failed: {e}")
+                    FAILURES.append(f"facebook: {e}")
+            if content.get("ig_post_video"):
+                try:
+                    url = publishers.get_public_url(reel, cfg)
+                    cid = publishers.ig_create_media(env["IG_USER_ID"], env["IG_ACCESS_TOKEN"],
+                                                     "REELS", url, caption[:2200])
+                    publishers.ig_publish(env["IG_USER_ID"], env["IG_ACCESS_TOKEN"], cid)
+                    print("   [IG] reel published")
+                    ok_any = True
+                except Exception as e:
+                    print(f"   [IG] failed: {e}")
+                    FAILURES.append(f"instagram: {e}")
+            if not ok_any:
+                print("   Nothing was published — this quote/background will be tried again next time.")
+                continue
+            db.mark(item["id"])
+            db.mark_background(bg_key)
+            backgrounds.cleanup_cache(cfg.get("background", {}).get("cache_dir", "downloads/backgrounds"))
+            posted_count += 1
+            continue
+
+        # ---------- Facebook ----------
+        if content.get("fb_post_video") and (local_img or mode == "quotes"):
+            try:
+                vid = video_maker.make_video(
+                    local_img, item["title"], "downloads/fb_post.mp4",
+                    duration=content.get("video_duration_sec", 8),
+                    size=tuple(content.get("video_size", [1080, 1080])),
+                    subtitle=subtitle)
+                publishers.fb_post_video(
+                    env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"],
+                    vid, item["title"], caption)
+                print("   [FB] video posted")
+            except Exception as e:
+                print(f"   [FB] video failed: {e}")
+
+        if content.get("fb_post_link"):
+            try:
+                publishers.fb_post_link(
+                    env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"], caption, item["link"])
+                print("   [FB] link post published")
+            except Exception as e:
+                print(f"   [FB] link post failed: {e}")
+
+        # ---------- Instagram (needs public media URL) ----------
+        if content.get("ig_post_video"):
+            if not local_img and mode != "quotes":
+                print("   [IG] no image available, skipping")
+            else:
+                try:
+                    if content.get("create_video"):
+                        vid = video_maker.make_video(
+                            local_img, item["title"], "downloads/ig_post.mp4",
+                            duration=content.get("video_duration_sec", 8),
+                            size=tuple(content.get("video_size", [1080, 1080])),
+                            subtitle=subtitle)
+                        url = publishers.get_public_url(vid, cfg)
+                        media_type = "VIDEO"
+                    elif local_img:
+                        url = publishers.get_public_url(local_img, cfg)
+                        media_type = "IMAGE"
+                    cid = publishers.ig_create_media(
+                        env["IG_USER_ID"], env["IG_ACCESS_TOKEN"], media_type, url, caption)
+                    publishers.ig_publish(
+                        env["IG_USER_ID"], env["IG_ACCESS_TOKEN"], cid)
+                    print("   [IG] video published")
+                except Exception as e:
+                    print(f"   [IG] failed: {e}")
+
+        db.mark(item["id"])
+        posted_count += 1
+
+    print(f"Done. Posted {posted_count} new item(s).")
+    return posted_count
+
+
+def main():
+    import argparse
+    import scheduler
+    ap = argparse.ArgumentParser(description="Motivational quote Reels -> Facebook + Instagram")
+    ap.add_argument("--loop", action="store_true",
+                    help="keep running and post daily at schedule.post_times (India time)")
+    ap.add_argument("--schedule", action="store_true",
+                    help="only show the upcoming post times (India / New York / California)")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    if args.schedule:
+        scheduler.print_upcoming(cfg, 6)
+    elif args.loop:
+        scheduler.run_forever(cfg, lambda: run_once(cfg))
+    else:
+        run_once(cfg)  # post one Reel right now (use this with cron / Task Scheduler / GitHub Actions)
+        if FAILURES:
+            print("\n❌ Problems in this run:\n - " + "\n - ".join(FAILURES))
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+requests
+beautifulsoup4
+feedparser
+pillow
+python-dotenv
+pyyaml
+imageio-ffmpeg
+tzdata>=2024.1   # time zones on Windows

@@ -1,0 +1,88 @@
+# =====================================================================
+# CONFIGURATION  (operational settings — safe to commit)
+# Secrets live in .env (see .env.example)
+# =====================================================================
+
+source:
+  mode: quotes                 # quotes | rss | html
+  url: "https://example.com"   # used only for rss/html modes
+  rss_url: ""                  # used only for rss mode
+  max_items_per_run: 1         # one fresh quote per run
+
+  # HTML scraping selectors (only used when mode=html)
+  selectors:
+    item: "article"
+    title: ".entry-title"
+    link: "a"
+    image: "img"
+    excerpt: ".entry-content"
+
+  # Motivational quotes source (mode=quotes)
+  quotes:
+    # Main source: quotes_library.json (bundled, hand-picked). Backup when it runs out:
+    backup_url: "https://dummyjson.com/quotes?limit=0"   # free, no key
+    blocked_authors: ["Abu Bakr", "Ali ibn", "Umar ibn", "Martin Luther", "Mother Teresa", "Dalai Lama", "Ali A. Saleh", "Bill Cosby"]
+    min_words: 3               # skip very short quotes
+    max_words: 40              # skip very long quotes (hard to read in a Reel)
+    require_motivational_topic: true   # quote must be about success, dreams, courage, discipline, etc.
+    blocked_words: ["dead", "death", "die", "dying", "died", "kill", "hate", "suicide", "war", "cruel", "regret",
+                    "lonely", "sad", "stupid", "fool", "evil", "enemy", "revenge", "lie", "liar",
+                    "god", "allah", "religion", "politics", "nuclear", "weapon", "sleep"]
+
+# ---- Reel style (word-by-word text over a nature video) ----
+reel:
+  enabled: true              # quotes mode -> vertical 1080x1920 Reel
+  seconds_per_word: 0.38     # reveal speed (lower = faster)
+  hold_seconds: 3.0          # how long the full quote stays at the end
+  lead_in_seconds: 0.6       # background only, before the first word
+  max_seconds: 30
+  music_dir: "music"         # drop free .mp3 tracks here (optional); else silent
+
+background:
+  keywords: ["forest", "waterfall", "ocean waves", "river", "rain forest", "mountain lake"]
+  local_dir: "backgrounds"   # your own clips (used first if present)
+  cache_dir: "downloads/backgrounds"
+  use_mixkit: true           # free curated clips, no key needed
+  use_wikimedia: true        # Creative Commons, no key (credit auto-added to caption)
+
+# ---- SEO caption + hashtags (used for quote Reels) ----
+caption:
+  max_hashtags: 5            # Instagram limit since Dec 2025 is 5 — do not raise
+  brand_line: ""             # e.g. "Follow @yourpage for daily motivation 🌿" (empty = rotating line)
+  ai:                        # OPTIONAL free AI writer for the hook + SEO line
+    enabled: false
+    base_url: "https://api.groq.com/openai/v1"   # any OpenAI-compatible free API (Groq, Gemini, OpenRouter)
+    model: "llama-3.1-8b-instant"
+    api_key_env: "AI_API_KEY"                   # put the key in .env
+
+schedule:
+  timezone: "Asia/Kolkata"     # times below are India time (IST)
+  post_times: ["07:30", "19:00"]
+  # 07:30 IST = 9:00 PM New York / 6:00 PM California (US evening peak) + India morning commute
+  # 19:00 IST = India evening prime time (7-10 PM)  + 8:30 AM New York (US morning scroll)
+  # Want your original times instead? use: ["15:00", "18:00"]
+  jitter_minutes: 7            # random 0-7 min delay so posts look natural (0 = exact time)
+  grace_minutes: 60            # if the PC wakes up late, still post if < 60 min late
+
+content:
+  create_video: true           # build a short video (text card + zoom) for Instagram
+  video_duration_sec: 8
+  video_size: [1080, 1080]     # square = Instagram friendly
+  hashtags: "#motivation #inspiration #quoteoftheday"   # only used for rss/html modes
+  caption_template: "{title}\n\n{excerpt}\n\n{hashtags}\n{link}"  # used for rss/html modes
+  fb_post_video: true          # post the Reel to your FB Page
+  fb_as_reel: true             # publish on Facebook as a REEL (falls back to normal video)
+  fb_post_link: false          # text-only FB post; off for quotes (video already has the caption)
+  ig_post_video: false         # OFF for now (Facebook only) — turn on after Instagram is linked
+
+# Where generated media is exposed at a PUBLIC url (required by Instagram API,
+# which can only fetch media from a public URL — it cannot accept file uploads).
+hosting:
+  method: "copy"                 # "copy" (recommended) or "imgur" (images only)
+  serve_dir: "public"            # files are copied here; this dir must be web-served
+  base_url: "https://your-site.com/autopost"   # public URL that maps to serve_dir
+  imgur_client_id: ""            # needed only if method=imgur
+
+storage:
+  posted_db: "data/posted.json"  # remembers what was already posted (no duplicates)
+  downloads: "downloads"

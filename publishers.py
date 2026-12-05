@@ -1,0 +1,152 @@
+"""
+publishers.py — post to Facebook & Instagram via the FREE Meta Graph API.
+
+Facebook (Page):  can upload files directly (photo/video) or post links.
+Instagram (Business/Creator linked to the Page): the API can ONLY fetch media
+from a PUBLIC url, so generated media is first exposed via `get_public_url`.
+
+All calls use access tokens from .env (never passwords).
+"""
+import os
+import time
+from pathlib import Path
+
+import requests
+
+GRAPH_VERSION = os.getenv("GRAPH_API_VERSION", "v27.0")
+GRAPH = f"https://graph.facebook.com/{GRAPH_VERSION}"
+
+
+def _check(r):
+    """raise_for_status, but show Meta's real error message (much easier to debug)."""
+    if r.status_code >= 400:
+        try:
+            err = r.json().get("error", {})
+            msg = f"{err.get('message')} (code {err.get('code')}, subcode {err.get('error_subcode')})"
+        except Exception:
+            msg = r.text[:300]
+        raise RuntimeError(f"Meta API error {r.status_code}: {msg}")
+    return r
+
+
+# ----------------------------------------------------------------------
+# Facebook Page publishing
+# ----------------------------------------------------------------------
+def fb_post_link(page_id, token, message, link):
+    r = requests.post(f"{GRAPH}/{page_id}/feed",
+                      params={"access_token": token},
+                      data={"message": message, "link": link}, timeout=30)
+    _check(r)
+    return r.json()
+
+
+def fb_post_photo(page_id, token, message, image_path):
+    with open(image_path, "rb") as f:
+        r = requests.post(f"{GRAPH}/{page_id}/photos",
+                          params={"access_token": token, "message": message},
+                          files={"source": f}, timeout=60)
+    _check(r)
+    return r.json()
+
+
+def fb_post_reel(page_id, token, video_path, description):
+    """Publish a vertical video as a Facebook REEL (3 steps: start -> upload -> finish)."""
+    # 1) start
+    r = _check(requests.post(f"{GRAPH}/{page_id}/video_reels",
+                             data={"upload_phase": "start", "access_token": token}, timeout=30))
+    video_id = r.json()["video_id"]
+    upload_url = r.json().get("upload_url") or f"https://rupload.facebook.com/video-upload/{GRAPH_VERSION}/{video_id}"
+    # 2) upload the file bytes
+    size = os.path.getsize(video_path)
+    with open(video_path, "rb") as f:
+        _check(requests.post(upload_url, data=f, timeout=300,
+                             headers={"Authorization": f"OAuth {token}",
+                                      "offset": "0", "file_size": str(size)}))
+    # 3) finish + publish
+    r = _check(requests.post(f"{GRAPH}/{page_id}/video_reels",
+                             data={"upload_phase": "finish", "video_id": video_id,
+                                   "video_state": "PUBLISHED", "description": description,
+                                   "access_token": token}, timeout=60))
+    return {"id": video_id, **r.json()}
+
+
+def fb_post_video(page_id, token, video_path, title, description):
+    with open(video_path, "rb") as f:
+        r = requests.post(f"{GRAPH}/{page_id}/videos",
+                          params={"access_token": token,
+                                  "title": title, "description": description},
+                          files={"source": f}, timeout=180)
+    _check(r)
+    return r.json()
+
+
+# ----------------------------------------------------------------------
+# Instagram publishing (Business/Creator account)
+# ----------------------------------------------------------------------
+def ig_create_media(ig_id, token, media_type, media_url, caption):
+    if media_type in ("VIDEO", "REELS"):
+        data = {"media_type": "REELS", "video_url": media_url,
+                "caption": caption, "share_to_feed": "true"}
+    else:  # single image post
+        data = {"image_url": media_url, "caption": caption}
+    r = requests.post(f"{GRAPH}/{ig_id}/media",
+                      params={"access_token": token}, data=data, timeout=30)
+    _check(r)
+    return r.json()["id"]
+
+
+def ig_wait_ready(ig_id, token, creation_id, timeout=300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = requests.get(f"{GRAPH}/{creation_id}",
+                         params={"access_token": token,
+                                 "fields": "status_code"}, timeout=30)
+        _check(r)
+        code = r.json().get("status_code", "")
+        if code == "FINISHED":
+            return True
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"IG media {creation_id} status: {code}")
+        time.sleep(5)
+    raise TimeoutError("Instagram media was not ready in time")
+
+
+def ig_publish(ig_id, token, creation_id):
+    ig_wait_ready(ig_id, token, creation_id)
+    r = requests.post(f"{GRAPH}/{ig_id}/media_publish",
+                      params={"access_token": token},
+                      data={"creation_id": creation_id}, timeout=30)
+    _check(r)
+    return r.json()
+
+
+# ----------------------------------------------------------------------
+# Hosting helper: make a local file reachable at a public URL (IG needs this)
+# ----------------------------------------------------------------------
+def get_public_url(local_path, cfg):
+    h = cfg.get("hosting", {})
+    method = h.get("method", "copy")
+    fname = os.path.basename(local_path)
+
+    if method == "copy":
+        serve_dir = Path(h["serve_dir"])
+        serve_dir.mkdir(parents=True, exist_ok=True)
+        serve_dir.joinpath(fname).write_bytes(Path(local_path).read_bytes())
+        base = h.get("base_url", "").rstrip("/")
+        if not base:
+            raise ValueError("hosting.base_url is required for method=copy")
+        return f"{base}/{fname}"
+
+    if method == "imgur":
+        if not local_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            raise ValueError("imgur hosting supports images only; use method=copy for video")
+        client_id = h.get("imgur_client_id")
+        if not client_id:
+            raise ValueError("hosting.imgur_client_id is required for method=imgur")
+        r = requests.post("https://api.imgur.com/3/image",
+                          headers={"Authorization": f"Client-ID {client_id}"},
+                          files={"image": open(local_path, "rb")}, timeout=30)
+        _check(r)
+        return r.json()["data"]["link"]
+
+    raise ValueError(f"Unknown hosting method: {method}")
