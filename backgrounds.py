@@ -10,7 +10,7 @@ Sources, tried in this order:
   1. local folder   backgrounds/*.mp4|*.webm|*.mov   (your own clips)
   2. Pexels API     free key (PEXELS_API_KEY)  — Pexels License, no credit needed
   3. Pixabay API    free key (PIXABAY_API_KEY) — Pixabay License, no credit needed
-  4. Mixkit         140 curated nature clips (mixkit_clips.json), no key, no credit needed
+  4. Mixkit         284 curated nature clips (mixkit_clips.json), no key, no credit needed
   5. Wikimedia Commons (no key) — Creative Commons; credit is added to the caption
 
 get_background(cfg, store) -> (local_path, credit_text, key, description)
@@ -121,14 +121,22 @@ def _mixkit_clips():
         return {"10993": "dreamlike waterfalls in the forest", "529": "forest stream in the sunlight"}
 
 
+def _mixkit_urls():
+    """Newer Mixkit clips use a different download address (stored in mixkit_urls.json)."""
+    try:
+        return json.loads((BASE / "mixkit_urls.json").read_text())
+    except Exception:
+        return {}
+
+
 def from_mixkit(cache, store):
     clips = _mixkit_clips()
     for _ in range(3):
         key = _pick_unused([f"mixkit:{cid}" for cid in clips], store, "mixkit")
         cid = key.split(":", 1)[1]
         try:
-            path = _download(f"https://assets.mixkit.co/videos/{cid}/{cid}-720.mp4",
-                             cache, f"mixkit_{cid}.mp4")
+            url = _mixkit_urls().get(cid, f"https://assets.mixkit.co/videos/{cid}/{cid}-720.mp4")
+            path = _download(url, cache, f"mixkit_{cid}.mp4")
             print(f"   [bg] clip: {clips[cid]}")
             return path, "", key
         except Exception as e:

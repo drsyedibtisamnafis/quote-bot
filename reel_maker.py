@@ -98,6 +98,79 @@ def _render_stage(words, pos, font, fs, n_full, new_alpha, author, author_alpha,
     return img
 
 
+def _watermark_layer(cfg):
+    """Full-frame RGBA layer with the brand badge: round logo + name in a soft pill."""
+    wm = (cfg or {}).get("watermark", {}) or {}
+    if not wm.get("enabled", False):
+        return None
+    base = Path(__file__).resolve().parent
+    text = wm.get("text", "").strip()
+    logo_path = base / wm.get("image", "")
+    opacity = float(wm.get("opacity", 0.92))
+    size = int(wm.get("logo_size", 112))
+    font = _font(int(wm.get("font_size", 46)))
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    tw = probe.textlength(text, font=font) if text else 0
+
+    # Use the Page's CURRENT profile picture (so a new profile photo updates the logo too);
+    # fall back to the bundled image if Facebook can't be reached.
+    page_id = os.getenv("FB_PAGE_ID", "").strip()
+    if wm.get("use_page_picture", True) and page_id:
+        try:
+            import requests
+            r = requests.get(f"https://graph.facebook.com/{page_id}/picture",
+                             params={"width": 400, "height": 400}, timeout=15)
+            if r.ok and r.headers.get("content-type", "").startswith("image"):
+                live = base / "downloads" / "page_logo.jpg"
+                live.parent.mkdir(parents=True, exist_ok=True)
+                live.write_bytes(r.content)
+                logo_path = live
+        except Exception as e:
+            print(f"   [watermark] using bundled logo ({e})")
+
+    logo = None
+    if logo_path.exists() and logo_path.is_file():
+        src = Image.open(logo_path).convert("RGBA")
+        side = int(min(src.size) * float(wm.get("logo_zoom", 1.0)))
+        src = src.crop(((src.width - side) // 2, (src.height - side) // 2,
+                        (src.width + side) // 2, (src.height + side) // 2))
+        big = size * 4  # supersample for smooth round edges
+        src = src.resize((big, big), Image.LANCZOS)
+        mask = Image.new("L", (big, big), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, big - 1, big - 1), fill=255)
+        circ = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        circ.paste(src, (0, 0), mask)
+        ring = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        ImageDraw.Draw(ring).ellipse((0, 0, big - 1, big - 1), outline=(255, 255, 255, 255), width=big // 18)
+        circ.alpha_composite(ring)
+        logo = circ.resize((size, size), Image.LANCZOS)
+
+    pad, gap = 12, 18
+    pill_h = (size if logo else int(font.size * 1.6)) + pad * 2
+    pill_w = pad + (size if logo else 0) + (gap if logo and text else 0) + int(tw) + (pad * 2 if text else pad)
+    margin_x, top_y = int(wm.get("margin_x", 36)), int(wm.get("top_y", 150))
+    pos = wm.get("position", "top_right")
+    x = W - margin_x - pill_w if "right" in pos else margin_x
+    y = top_y if "top" in pos else H - top_y - pill_h
+
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    d.rounded_rectangle((x, y, x + pill_w, y + pill_h), radius=pill_h // 2, fill=(0, 0, 0, 95))
+    cx = x + pad
+    if logo:
+        layer.alpha_composite(logo, (cx, y + pad))
+        cx += size + gap
+    if text:
+        bbox = d.textbbox((0, 0), text, font=font)
+        ty = y + (pill_h - (bbox[3] - bbox[1])) // 2 - bbox[1]
+        d.text((cx, ty), text, font=font, fill=(255, 255, 255, 255),
+               stroke_width=2, stroke_fill=(0, 0, 0, 160))
+    if opacity < 1:
+        alpha = layer.getchannel("A").point(lambda v: int(v * opacity))
+        layer.putalpha(alpha)
+    return layer
+
+
 def make_reel(quote, author, background, output, cfg=None):
     cfg = cfg or {}
     per_word = float(cfg.get("seconds_per_word", 0.38))
@@ -120,8 +193,13 @@ def make_reel(quote, author, background, output, cfg=None):
     tmp = Path(tempfile.mkdtemp(prefix="reel_"))
     frames = []  # (png, duration)
 
+    wm_layer = _watermark_layer(cfg)
+
     def add(img, dur):
         p = tmp / f"s{len(frames):04d}.png"
+        if wm_layer is not None:
+            img = img.copy()
+            img.alpha_composite(wm_layer)
         img.save(p)
         frames.append((p, dur))
 

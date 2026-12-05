@@ -37,6 +37,17 @@ reel:
   lead_in_seconds: 0.6       # background only, before the first word
   max_seconds: 30
   music_dir: "music"         # drop free .mp3 tracks here (optional); else silent
+  watermark:                 # brand badge shown in the corner of every Reel
+    enabled: true
+    use_page_picture: true     # always use the Page's current profile picture
+    image: "page_profile.jpg"  # backup copy of the Miss cuto profile picture
+    text: "Miss cuto"
+    position: "top_right"      # top_right | top_left | bottom_right | bottom_left
+    top_y: 150                 # distance from the top edge (keeps it below the app's top bar)
+    logo_size: 112
+    logo_zoom: 0.85            # <1 zooms into the picture (bigger face)
+    font_size: 46
+    opacity: 0.92
 
 background:
   keywords: ["forest", "waterfall", "ocean waves", "river", "rain forest", "mountain lake"]
