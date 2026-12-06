@@ -38,6 +38,24 @@ reel:
   max_seconds: 30
   min_seconds: 12            # Reels are never shorter than this (Facebook pays only for 10s+)
   music_dir: "music"         # drop free .mp3 tracks here (optional); else silent
+  avatar:                    # Zoya's photo talks under the quote (lips, smile, eyebrows, blinks, head)
+    enabled: true
+    style: "photos"            # photos = real photos listed in avatar_faces.json | cartoon = drawn girl
+    photo_order: "rotate"      # rotate = a different photo every Reel | random
+    engine: "musetalk"         # musetalk = real AI lip-sync (slow on GitHub, ~15-30 min) | simple = quick photo warp
+    ai_max_minutes: 45         # if the AI would take longer than this, use the simple mouth instead
+    open_frac: 0.15            # how wide the mouth opens on loud sounds
+    head_motion: 1.0           # 0 = still head, 1 = natural nods and sway
+    head_move: 1.0             # her head moves on its own (nods, tilts, small turns); 0 = off, 1.5 = livelier
+    head_turn: 1.0             # right-left head turns: 0 = none, 1 = clear, 1.4 = big
+    camera_sway: 0.35
+    backdrop: "photos"         # photos = her background is removed and a free photo is put behind her | room = original
+    backdrop_blur: 0.006       # soft blur of the photo behind her (0 = sharp)
+    backdrop_ids: [10, 11, 17, 28, 37, 54, 56, 82, 106, 110, 128, 152, 165, 189, 206, 213, 223, 235]   # free Unsplash photos (picsum.photos ids)          # gentle hand-held phone feel for the whole circle
+    size: 380                  # circle size in pixels
+    top_y: 1190                # distance of the circle from the top of the video
+    face_zoom: 2.9             # bigger = more of the head/hijab in the circle (2.9 = head + shoulders + photo behind)
+    face_center: 0.6           # where her face sits in the circle (bigger = face higher, more shoulders)
   voice:                     # free AI voice-over (Kokoro, Apache-2.0 — commercial use OK)
     enabled: true
     voice: "af_nicole"       # chosen: whispery, relaxed. Other female voices: af_heart, af_bella, bf_emma, af_nicole …
@@ -45,9 +63,9 @@ reel:
     author_gap: 0.35         # pause before the author's name is read
   watermark:                 # brand badge shown in the corner of every Reel
     enabled: true
-    use_page_picture: true     # always use the Page's current profile picture
-    image: "page_profile.jpg"  # backup copy of the Miss cuto profile picture
-    text: "Miss cuto"
+    use_page_picture: true     # always use the Page's CURRENT profile picture
+    image: "page_photo.jpg"    # backup copy of the profile picture (if Facebook can't be reached)
+    text: "Zoya Fatima"
     position: "top_right"      # top_right | top_left | bottom_right | bottom_left
     top_y: 150                 # distance from the top edge (keeps it below the app's top bar)
     logo_size: 112

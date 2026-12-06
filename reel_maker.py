@@ -171,6 +171,120 @@ def _watermark_layer(cfg):
     return layer
 
 
+def _photo_mouth(src, level, acfg):
+    """Real-photo lip-sync: gently drops the lower lip + chin and shows a dark mouth
+    opening between the lips. level 0 = untouched photo, 1-3 = more and more open."""
+    import numpy as np
+    if not level:
+        return src
+    a = np.asarray(src.convert("RGB")).astype(np.float32)
+    H, W = a.shape[:2]
+    mx, my = acfg.get("mouth_center", [342, 412])
+    half = float(acfg.get("mouth_width", 92)) / 2
+    curve = float(acfg.get("mouth_curve", 4))        # lip line is this many px lower at the corners
+    chin = float(acfg.get("chin_y", 485))
+    A = float(acfg.get("open_px", [0, 7, 12, 17])[level])
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    u = np.clip((xs - mx) / (half * 1.25), -1, 1)
+    bump = np.cos(u * np.pi / 2) ** 2                # 1 in the middle, 0 at the corners
+    line = my + curve * u ** 2                       # where the lips meet
+    jaw = np.clip((xs - mx) / (half * 1.9), -1, 1)
+    jawb = np.cos(jaw * np.pi / 2) ** 2
+    below = ys >= line
+    f = np.clip(1 - (ys - line) / (chin - line), 0, 1)
+    d = A * np.where(below, np.maximum(bump, jawb * 0.85) * f, 0)
+    ysrc = ys - d
+    # bilinear sample
+    y0 = np.clip(np.floor(ysrc).astype(int), 0, H - 2)
+    t = (ysrc - y0)[..., None]
+    xi = xs.astype(int)
+    out = a[y0, xi] * (1 - t) + a[y0 + 1, xi] * t
+    # mouth interior where the lower lip moved away
+    gap = below & (ysrc < line)
+    depth = np.clip((line - ysrc) / max(A, 1), 0, 1)[..., None]   # 0 at upper lip .. 1 at lower lip
+    inner = np.array([45, 10, 16], np.float32) * (1 - depth) + np.array([105, 32, 40], np.float32) * depth
+    if level >= 2:   # hint of upper teeth just under the top lip
+        teeth = (depth < 0.22)[..., 0] & (np.abs(xs - mx) < half * 0.45)
+        inner[teeth] = inner[teeth] * 0.45 + np.array([205, 195, 190], np.float32) * 0.55
+    m = (gap * np.clip(bump * 1.6, 0, 1))[..., None]
+    out = out * (1 - m) + inner * m
+    from PIL import Image as _I, ImageFilter as _F
+    res = _I.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+    # soften the edges of the opening slightly
+    soft = res.filter(_F.GaussianBlur(0.8))
+    mask = _I.fromarray((np.clip(m[..., 0] * 3, 0, 1) * 255).astype(np.uint8)).filter(_F.MaxFilter(3))
+    res.paste(soft, (0, 0), mask)
+    return res.convert("RGBA")
+
+
+def _avatar_states(acfg):
+    """Talking-avatar badge: the Page's cartoon girl in a circle, with 4 mouth shapes
+    (0 = her normal smile, 1-3 = mouth more and more open). Returns 4 RGBA images."""
+    base = Path(__file__).resolve().parent
+    src = Image.open(base / acfg.get("image", "page_profile.jpg")).convert("RGBA")
+    S = 4  # draw at 4x for smooth edges
+    big = src.resize((src.width * S, src.height * S), Image.LANCZOS)
+    mx, my = acfg.get("mouth_center", [206, 289])
+    mw = int(acfg.get("mouth_width", 46))
+    skin = tuple(acfg.get("skin_color", [255, 230, 217])) + (255,)
+    line = (60, 30, 20, 255)
+    states = []
+    photo = acfg.get("style", "cartoon") == "photo"
+    for level in range(4):
+        if photo:
+            im = _photo_mouth(src, level, acfg).resize(big.size, Image.LANCZOS)
+        else:
+            im = big.copy()
+        if level and not photo:
+            d = ImageDraw.Draw(im)
+            # hide the drawn smile
+            d.ellipse(((mx - mw / 2 - 3) * S, (my - 10) * S, (mx + mw / 2 + 3) * S, (my + 10) * S), fill=skin)
+            w = mw * (0.6 + 0.12 * level)           # mouth width
+            h = 5 + 8 * level                        # mouth opening
+            top = my - 4
+            box = ((mx - w / 2) * S, (top - h) * S, (mx + w / 2) * S, (top + h) * S)
+            d.chord(box, 0, 180, fill=(150, 45, 55, 255), outline=line, width=int(1.8 * S))
+            if level >= 2:  # little tongue
+                tw = w * 0.5
+                d.chord(((mx - tw / 2) * S, (top + h * 0.45) * S, (mx + tw / 2) * S, (top + h * 1.45) * S),
+                        180, 360, fill=(235, 120, 130, 255))
+        # crop to the face and make it round
+        zoom = float(acfg.get("zoom", 0.85))
+        side = int(min(src.size) * zoom * S)
+        cx = int(big.width * float(acfg.get("center_x", 0.5)))
+        cy = int(big.height * float(acfg.get("center_y", 0.55)))
+        crop = im.crop((cx - side // 2, cy - side // 2, cx + side // 2, cy + side // 2))
+        size = int(acfg.get("size", 260))
+        ring = max(6, size // 28)
+        canvas = Image.new("RGBA", (size * S, size * S), (0, 0, 0, 0))
+        face = crop.resize((size * S - 2 * ring * S, size * S - 2 * ring * S), Image.LANCZOS)
+        mask = Image.new("L", face.size, 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, face.width - 1, face.height - 1), fill=255)
+        cd = ImageDraw.Draw(canvas)
+        cd.ellipse((0, 0, size * S - 1, size * S - 1), fill=(255, 255, 255, 255))            # white ring
+        canvas.paste(face, (ring * S, ring * S), mask)
+        states.append(canvas.resize((size, size), Image.LANCZOS))
+    return states
+
+
+def _mouth_levels(track, sr, fps=30):
+    """Voice loudness per video frame -> mouth level 0..3 (simple lip-sync)."""
+    import numpy as np
+    hop = sr // fps
+    n = len(track) // hop
+    rms = np.array([float(np.sqrt(np.mean(track[i * hop:(i + 1) * hop] ** 2))) for i in range(n)])
+    if not len(rms) or rms.max() <= 0:
+        return [0] * n
+    rms = rms / np.percentile(rms[rms > 0], 95)
+    levels = np.digitize(rms, [0.12, 0.35, 0.65])
+    # tiny smoothing: no single-frame flicker
+    out = list(levels)
+    for i in range(1, len(out) - 1):
+        if out[i - 1] == out[i + 1] != out[i]:
+            out[i] = out[i - 1]
+    return [int(x) for x in out]
+
+
 KOKORO_FILES = {
     "kokoro-v1.0.int8.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx",
     "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
@@ -214,9 +328,18 @@ def make_reel(quote, author, background, output, cfg=None):
     music_dir = cfg.get("music_dir", "music")
 
     words = [w for w in quote.replace("\n", " ").split(" ") if w]
-    font, fs, lines = _layout(words, W - 180, int(H * 0.55))
-    block_h = len(lines) * int(fs * 1.3)
-    top_y = (H - block_h) // 2 - 60
+    acfg = cfg.get("avatar", {}) or {}
+    avatar_on = bool(acfg.get("enabled", False)) and bool((cfg.get("voice", {}) or {}).get("enabled", False))
+    if avatar_on:  # quote sits higher; the talking girl goes below it
+        area_top, area_bottom = 300, int(acfg.get("top_y", 1250)) - 40
+        afs_guess = 60
+        font, fs, lines = _layout(words, W - 180, area_bottom - area_top - afs_guess - 70)
+        block_h = len(lines) * int(fs * 1.3)
+        top_y = area_top + max(0, (area_bottom - area_top - block_h - afs_guess - 50) // 2)
+    else:
+        font, fs, lines = _layout(words, W - 180, int(H * 0.55))
+        block_h = len(lines) * int(fs * 1.3)
+        top_y = (H - block_h) // 2 - 60
     pos, bottom = _positions(words, font, fs, lines, top_y)
 
     afont = _font(max(44, int(fs * 0.55)))
@@ -299,6 +422,37 @@ def make_reel(quote, author, background, output, cfg=None):
         track = track / peak * 0.9
         voice_wav = tmp / "voice.wav"
         sf.write(voice_wav, np.stack([track, track], axis=1), sr)
+
+    avatar_list = None
+    avatar_seq = None
+    if avatar_on and voice_wav and acfg.get("style", "cartoon") in ("photo", "photos"):
+        try:   # real photo: one frame per video frame (lips, blinks, head motion)
+            import talking_head
+            avatar_seq = talking_head.render_frames(track, sr, acfg, tmp / "avatar",
+                                                    n_frames=int(duration * 30) + 2, fps=30)
+        except Exception as e:
+            print(f"   [avatar] skipped: {e}")
+            avatar_seq = None
+    elif avatar_on and voice_wav:
+        try:
+            states = _avatar_states(acfg)
+            for i, st in enumerate(states):
+                st.save(tmp / f"mouth{i}.png")
+            levels = _mouth_levels(track, sr, 30)
+            runs = []  # merge equal neighbours -> (level, seconds)
+            for lv in levels:
+                if runs and runs[-1][0] == lv:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([lv, 1])
+            avatar_list = tmp / "avatar.txt"
+            with open(avatar_list, "w") as f:
+                for lv, nfr in runs:
+                    f.write(f"file '{tmp / f'mouth{lv}.png'}'\nduration {nfr / 30:.4f}\n")
+                f.write(f"file '{tmp / 'mouth0.png'}'\n")
+        except Exception as e:
+            print(f"   [avatar] skipped: {e}")
+            avatar_list = None
     lst = tmp / "list.txt"
     with open(lst, "w") as f:
         for p, dur in frames:
@@ -329,10 +483,22 @@ def make_reel(quote, author, background, output, cfg=None):
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     if voice_wav:
         cmd += ["-i", str(voice_wav)]
+    if avatar_list:
+        cmd += ["-f", "concat", "-safe", "0", "-i", str(avatar_list)]
+    elif avatar_seq:
+        cmd += ["-framerate", "30", "-i", avatar_seq]
 
     music_vol = float(vcfg.get("music_volume_under_voice", 0.15)) if voice_wav else 0.8
-    fc = (f"{bg_chain};[1:v]format=rgba[ov];"
-          f"[bg][ov]overlay=0:0:eof_action=repeat,format=yuv420p[v];"
+    if avatar_list or avatar_seq:
+        av_idx = 4 if voice_wav else 3
+        asz = int(acfg.get("size", 260))
+        ax = (W - asz) // 2
+        ay = int(acfg.get("top_y", 1250))
+        vid = (f"[bg][ov]overlay=0:0:eof_action=repeat[t];[{av_idx}:v]format=rgba,fps=30[avt];"
+               f"[t][avt]overlay={ax}:{ay}:eof_action=repeat,format=yuv420p[v];")
+    else:
+        vid = "[bg][ov]overlay=0:0:eof_action=repeat,format=yuv420p[v];"
+    fc = (f"{bg_chain};[1:v]format=rgba[ov];" + vid +
           f"[2:a]aresample=44100,afade=t=in:d=0.5,afade=t=out:st={max(0, duration - 1):.2f}:d=1,volume={music_vol}[m]")
     if voice_wav:
         fc += (";[3:a]aresample=44100[vo];"

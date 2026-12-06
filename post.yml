@@ -1,0 +1,121 @@
+name: Post quote Reel
+
+# GitHub's timer is often late, so it checks every 15 minutes.
+# Each check takes a few seconds; the Reel is posted only at the first
+# check after 7:30 AM and after 7:00 PM India time (once per slot).
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:           # "Run workflow" button = post right now
+    inputs:
+      test:
+        description: "Test only: make a Reel but do NOT post it"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: quote-reel
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90          # the AI lip-sync is slow on GitHub's free computers
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is it posting time?
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          POST_TIMES: "07:30,19:00"     # India time (IST)
+          LATE_MINUTES: "150"           # still post if GitHub is up to 2.5 h late
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timedelta, timezone
+          IST = timezone(timedelta(hours=5, minutes=30))
+          now = datetime.now(IST)
+          go = os.environ["EVENT"] != "schedule"          # manual run: always post
+          if not go:
+              try:
+                  last = json.load(open("data/posted.json")).get("last_post_at")
+                  last = datetime.fromisoformat(last).astimezone(IST) if last else None
+              except Exception:
+                  last = None
+              late = timedelta(minutes=int(os.environ["LATE_MINUTES"]))
+              for t in os.environ["POST_TIMES"].split(","):
+                  hh, mm = map(int, t.split(":"))
+                  slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                  if slot <= now <= slot + late and (last is None or last < slot):
+                      go = True
+          print(f"{now:%Y-%m-%d %H:%M} IST -> {'POST' if go else 'not posting time, skip'}")
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"go={'true' if go else 'false'}\n")
+          PY
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.go == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        if: steps.check.outputs.go == 'true'
+        run: |
+          pip install -r requirements.txt
+          # free AI lip-sync (MuseTalk) needs these; CPU-only versions
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "diffusers>=0.30,<0.36" "transformers>=4.39,<4.57"
+
+      - name: Remember the AI models (download only once)
+        if: steps.check.outputs.go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/musetalk
+          key: musetalk-v15-1
+
+      - name: Download AI models if missing
+        if: steps.check.outputs.go == 'true'
+        run: python -c "import lipsync; lipsync.ensure_models()"
+
+      - name: Test Reel (not posted)
+        if: steps.check.outputs.go == 'true' && inputs.test
+        run: |
+          mkdir -p preview
+          set -o pipefail
+          python -u test_reel.py 2>&1 | tee preview/test_log.txt || true
+          git config user.name "quote-bot"
+          git config user.email "quote-bot@users.noreply.github.com"
+          git add -f preview/test_log.txt
+          [ -f preview/test_reel.mp4 ] && git add -f preview/test_reel.mp4
+          git commit -m "Test Reel preview" && git pull --rebase && git push
+
+      - name: Make and post Reel
+        if: steps.check.outputs.go == 'true' && !inputs.test
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          FORCE_POST: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+        run: python main.py
+
+      - name: Save posting history (no repeats)
+        if: always() && steps.check.outputs.go == 'true' && !inputs.test
+        run: |
+          git config user.name "quote-bot"
+          git config user.email "quote-bot@users.noreply.github.com"
+          if [ -f data/posted.json ]; then
+            git add -f data/posted.json
+            git diff --cached --quiet || (git commit -m "Update posting history" && git pull --rebase && git push)
+          fi
+
+      - name: Keep the Reel for 7 days
+        if: always() && steps.check.outputs.go == 'true' && !inputs.test
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel
+          path: downloads/reel.mp4
+          retention-days: 7
+          if-no-files-found: ignore
