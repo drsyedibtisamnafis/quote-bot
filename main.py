@@ -60,6 +60,43 @@ def build_caption(item, cfg):
     ).strip()
 
 
+def _cloud_guard(cfg, db):
+    """On GitHub Actions: avoid double posts and posts at odd hours.
+
+    GitHub's own timer can start runs hours late. So:
+      * never post if the last post was less than `min_hours_between_posts` ago
+      * a run started by GitHub's timer (event "schedule") only posts near a planned time
+    Set FORCE_POST=1 to skip these checks.
+    Returns a reason string to skip, or "" to go ahead.
+    """
+    if not os.getenv("GITHUB_ACTIONS") or os.getenv("FORCE_POST"):
+        return ""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    sc = cfg.get("schedule", {})
+    tz = ZoneInfo(sc.get("timezone", "Asia/Kolkata"))
+    now = datetime.now(tz)
+    gap = float(sc.get("min_hours_between_posts", 3))
+    last = db.data.get("last_post_at")
+    if last:
+        try:
+            since = now - datetime.fromisoformat(last).astimezone(tz)
+            if since < timedelta(hours=gap):
+                return f"last post was only {since.total_seconds() / 3600:.1f} h ago (minimum {gap:g} h)"
+        except Exception:
+            pass
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+        early = timedelta(minutes=float(sc.get("allow_early_minutes", 45)))
+        late = timedelta(minutes=float(sc.get("allow_late_minutes", 150)))
+        for t in sc.get("post_times", []):
+            hh, mm = map(int, t.split(":"))
+            planned = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if planned - early <= now <= planned + late:
+                return ""
+        return f"GitHub started this run at {now:%H:%M} — too far from the planned times {sc.get('post_times')}"
+    return ""
+
+
 def run_once(cfg):
     env = cfg["_env"]
     content = cfg["content"]
@@ -71,6 +108,10 @@ def run_once(cfg):
         raise SystemExit(f"Missing env values: {missing}. Fill in .env (see README).")
 
     db = store.PostedStore(cfg["storage"]["posted_db"])
+    skip = _cloud_guard(cfg, db)
+    if skip:
+        print(f"⏭️  Not posting this time: {skip}")
+        return
     content = cfg["content"]
     mode = cfg["source"].get("mode", "rss")
     if mode == "quotes":
@@ -148,7 +189,9 @@ def run_once(cfg):
                 print("   Nothing was published — this quote/background will be tried again next time.")
                 continue
             db.mark(item["id"])
-            db.mark_background(bg_key)
+            from datetime import datetime
+            db.data["last_post_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            db.mark_background(bg_key)  # also saves posted.json
             backgrounds.cleanup_cache(cfg.get("background", {}).get("cache_dir", "downloads/backgrounds"))
             posted_count += 1
             continue

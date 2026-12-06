@@ -75,6 +75,9 @@ caption:
 schedule:
   timezone: "Asia/Kolkata"     # times below are India time (IST)
   post_times: ["07:30", "19:00"]
+  min_hours_between_posts: 3   # cloud: never two posts closer than this
+  allow_early_minutes: 45      # cloud: GitHub-timer runs only post from 45 min before…
+  allow_late_minutes: 150      # …to 2.5 hours after a planned time (GitHub can be very late)
   # 07:30 IST = 9:00 PM New York / 6:00 PM California (US evening peak) + India morning commute
   # 19:00 IST = India evening prime time (7-10 PM)  + 8:30 AM New York (US morning scroll)
   # Want your original times instead? use: ["15:00", "18:00"]
