@@ -1,10 +1,12 @@
 name: Post quote Reel
 
+# GitHub's timer is often late, so it checks every 15 minutes.
+# Each check takes a few seconds; the Reel is posted only at the first
+# check after 7:30 AM and after 7:00 PM India time (once per slot).
 on:
   schedule:
-    - cron: "50 1 * * *"
-    - cron: "20 13 * * *"
-  workflow_dispatch: {}
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch: {}        # "Run workflow" button = post right now
 
 permissions:
   contents: write
@@ -20,22 +22,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Is it posting time?
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          POST_TIMES: "07:30,19:00"     # India time (IST)
+          LATE_MINUTES: "150"           # still post if GitHub is up to 2.5 h late
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timedelta, timezone
+          IST = timezone(timedelta(hours=5, minutes=30))
+          now = datetime.now(IST)
+          go = os.environ["EVENT"] != "schedule"          # manual run: always post
+          if not go:
+              try:
+                  last = json.load(open("data/posted.json")).get("last_post_at")
+                  last = datetime.fromisoformat(last).astimezone(IST) if last else None
+              except Exception:
+                  last = None
+              late = timedelta(minutes=int(os.environ["LATE_MINUTES"]))
+              for t in os.environ["POST_TIMES"].split(","):
+                  hh, mm = map(int, t.split(":"))
+                  slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                  if slot <= now <= slot + late and (last is None or last < slot):
+                      go = True
+          print(f"{now:%Y-%m-%d %H:%M} IST -> {'POST' if go else 'not posting time, skip'}")
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"go={'true' if go else 'false'}\n")
+          PY
+
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.go == 'true'
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install
+        if: steps.check.outputs.go == 'true'
         run: pip install -r requirements.txt
 
       - name: Make and post Reel
+        if: steps.check.outputs.go == 'true'
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          FORCE_POST: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: python main.py
 
       - name: Save posting history (no repeats)
-        if: always()
+        if: always() && steps.check.outputs.go == 'true'
         run: |
           git config user.name "quote-bot"
           git config user.email "quote-bot@users.noreply.github.com"
@@ -45,7 +80,7 @@ jobs:
           fi
 
       - name: Keep the Reel for 7 days
-        if: always()
+        if: always() && steps.check.outputs.go == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: reel
