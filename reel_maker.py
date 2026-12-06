@@ -171,6 +171,40 @@ def _watermark_layer(cfg):
     return layer
 
 
+KOKORO_FILES = {
+    "kokoro-v1.0.int8.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx",
+    "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+}
+
+
+def _speak(texts, vcfg):
+    """Read each text aloud with the free Kokoro voice (Apache-2.0). Returns ([float32 arrays], sample_rate)."""
+    import requests
+    from kokoro_onnx import Kokoro
+    cache = Path(os.path.expanduser(vcfg.get("model_dir", "~/.cache/kokoro")))
+    cache.mkdir(parents=True, exist_ok=True)
+    for name, url in KOKORO_FILES.items():
+        f = cache / name
+        if not f.exists() or f.stat().st_size < 1_000_000:
+            print(f"   [voice] downloading {name} (first run only)…")
+            with requests.get(url, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(f, "wb") as fh:
+                    for chunk in r.iter_content(1 << 20):
+                        fh.write(chunk)
+    k = Kokoro(str(cache / "kokoro-v1.0.int8.onnx"), str(cache / "voices-v1.0.bin"))
+    voice = vcfg.get("voice", "af_heart")
+    lang = vcfg.get("lang") or ("en-gb" if voice.startswith("b") else "en-us")
+    out, sr = [], 24000
+    for t in texts:
+        if not t:
+            out.append(None)
+            continue
+        samples, sr = k.create(t, voice=voice, speed=float(vcfg.get("speed", 0.9)), lang=lang)
+        out.append(samples.astype("float32"))
+    return out, sr
+
+
 def make_reel(quote, author, background, output, cfg=None):
     cfg = cfg or {}
     per_word = float(cfg.get("seconds_per_word", 0.38))
@@ -203,19 +237,68 @@ def make_reel(quote, author, background, output, cfg=None):
         img.save(p)
         frames.append((p, dur))
 
+    # ---- optional voice-over: words appear in step with the voice ----
+    vcfg = cfg.get("voice", {}) or {}
+    voice_audio = None  # (quote_samples, author_samples, sr)
+    if vcfg.get("enabled", False):
+        try:
+            spoken_author = author.strip() if author and author.strip().lower() not in ("unknown", "anonymous") else ""
+            (q_snd, a_snd), sr = _speak([quote.replace("\n", " "), spoken_author], vcfg)
+            voice_audio = (q_snd, a_snd, sr)
+            print(f"   [voice] {vcfg.get('voice', 'af_heart')}: {len(q_snd) / sr:.1f}s")
+        except Exception as e:
+            print(f"   [voice] failed, making a silent Reel instead: {e}")
+            voice_audio = None
+
+    if voice_audio:
+        q_dur = len(voice_audio[0]) / voice_audio[2]
+        # longer words take longer to say; the voice also pauses after . , ; etc.
+        weights = [len(w.strip(".,;:!?\"'")) + 2 + (5 if w.rstrip("\"'")[-1:] in ".!?" else 2.5 if w.rstrip("\"'")[-1:] in ",;:" else 0)
+                   for w in words]
+        slots = [q_dur * w_ / sum(weights) for w_ in weights]
+    else:
+        slots = [per_word] * len(words)
+
     blank = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     add(blank, lead_in)
-    fade_steps, fade_dt = (90, 170, 255), 0.05
+    fade_steps = (90, 170, 255)
     for k in range(len(words)):
+        fade_dt = min(0.05, slots[k] / 4)
         for a in fade_steps:
             add(_render_stage(words, pos, font, fs, k, a, "", 0, author_xy, afont), fade_dt)
         add(_render_stage(words, pos, font, fs, k, 255, "", 0, author_xy, afont),
-            max(0.05, per_word - fade_dt * len(fade_steps)))
+            max(0.02, slots[k] - fade_dt * len(fade_steps)))
+    author_gap = float(vcfg.get("author_gap", 0.35)) if voice_audio else 0.0
+    if author_gap:
+        add(_render_stage(words, pos, font, fs, len(words), 0, "", 0, author_xy, afont), author_gap)
+    author_start = sum(d for _, d in frames)
     for a in (80, 160, 255):  # all words white, author fades in
         add(_render_stage(words, pos, font, fs, len(words), 0, author_txt, a, author_xy, afont), 0.08)
-    add(_render_stage(words, pos, font, fs, len(words), 0, author_txt, 255, author_xy, afont), hold)
+    end_hold = hold
+    if voice_audio and voice_audio[1] is not None:
+        end_hold = max(hold, len(voice_audio[1]) / voice_audio[2] + 1.5)
+    # never shorter than min_seconds (Facebook only pays for Reels of 10s+)
+    so_far = sum(d for _, d in frames)
+    end_hold = max(end_hold, float(cfg.get("min_seconds", 12)) - so_far)
+    add(_render_stage(words, pos, font, fs, len(words), 0, author_txt, 255, author_xy, afont), end_hold)
 
     duration = min(max_dur, sum(d for _, d in frames))
+
+    voice_wav = None
+    if voice_audio:
+        import numpy as np
+        import soundfile as sf
+        q_snd, a_snd, sr = voice_audio
+        track = np.zeros(int(sr * (duration + 0.5)), dtype="float32")
+        i0 = int(sr * lead_in)
+        track[i0:i0 + len(q_snd)] = q_snd[:max(0, len(track) - i0)]
+        if a_snd is not None:
+            i1 = int(sr * (author_start + 0.1))
+            track[i1:i1 + len(a_snd)] = a_snd[:max(0, len(track) - i1)]
+        peak = float(np.abs(track).max() or 1.0)
+        track = track / peak * 0.9
+        voice_wav = tmp / "voice.wav"
+        sf.write(voice_wav, np.stack([track, track], axis=1), sr)
     lst = tmp / "list.txt"
     with open(lst, "w") as f:
         for p, dur in frames:
@@ -244,10 +327,18 @@ def make_reel(quote, author, background, output, cfg=None):
         cmd += ["-stream_loop", "-1", "-i", music]
     else:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+    if voice_wav:
+        cmd += ["-i", str(voice_wav)]
 
+    music_vol = float(vcfg.get("music_volume_under_voice", 0.15)) if voice_wav else 0.8
     fc = (f"{bg_chain};[1:v]format=rgba[ov];"
           f"[bg][ov]overlay=0:0:eof_action=repeat,format=yuv420p[v];"
-          f"[2:a]afade=t=in:d=0.5,afade=t=out:st={max(0, duration - 1):.2f}:d=1,volume=0.8[a]")
+          f"[2:a]aresample=44100,afade=t=in:d=0.5,afade=t=out:st={max(0, duration - 1):.2f}:d=1,volume={music_vol}[m]")
+    if voice_wav:
+        fc += (";[3:a]aresample=44100[vo];"
+               "[m][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]")
+    else:
+        fc += ";[m]anull[a]"
     cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]",
             "-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-profile:v", "high", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",

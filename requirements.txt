@@ -6,3 +6,5 @@ python-dotenv
 pyyaml
 imageio-ffmpeg
 tzdata>=2024.1   # time zones on Windows
+kokoro-onnx>=0.4
+soundfile

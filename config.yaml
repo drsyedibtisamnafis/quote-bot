@@ -36,7 +36,13 @@ reel:
   hold_seconds: 3.0          # how long the full quote stays at the end
   lead_in_seconds: 0.6       # background only, before the first word
   max_seconds: 30
+  min_seconds: 12            # Reels are never shorter than this (Facebook pays only for 10s+)
   music_dir: "music"         # drop free .mp3 tracks here (optional); else silent
+  voice:                     # free AI voice-over (Kokoro, Apache-2.0 — commercial use OK)
+    enabled: true
+    voice: "af_nicole"       # chosen: whispery, relaxed. Other female voices: af_heart, af_bella, bf_emma, af_nicole …
+    speed: 0.9               # 1.0 = normal, lower = calmer
+    author_gap: 0.35         # pause before the author's name is read
   watermark:                 # brand badge shown in the corner of every Reel
     enabled: true
     use_page_picture: true     # always use the Page's current profile picture
