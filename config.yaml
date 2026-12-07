@@ -132,3 +132,8 @@ hosting:
 storage:
   posted_db: "data/posted.json"  # remembers what was already posted (no duplicates)
   downloads: "downloads"
+
+# The bot updates its own code from this public Google Drive folder (files named update-YYYYMMDD-HHMM.zip).
+auto_update:
+  enabled: true
+  drive_folder: "1w5zf8Y6pXPb9hShGhfisxezT8tz9hFh3"

@@ -303,4 +303,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import auto_update
+    auto_update.check_and_restart()   # on GitHub: use the newest code from the Drive folder first
     main()
