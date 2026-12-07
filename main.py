@@ -86,7 +86,7 @@ def _cloud_guard(cfg, db):
                 return f"last post was only {since.total_seconds() / 3600:.1f} h ago (minimum {gap:g} h)"
         except Exception:
             pass
-    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule" or os.getenv("REEL_TIMER"):
         # the ~60 s AI Reel takes 1-2.5 hours to make, so making starts early
         early = timedelta(minutes=float(sc.get("allow_early_minutes", 45)) +
                           float(sc.get("make_minutes_before", 0)))
@@ -102,7 +102,7 @@ def _cloud_guard(cfg, db):
 
 def _wait_for_post_time(cfg):
     """Reel is ready early? Wait until the planned time (07:30 / 19:00) before posting."""
-    if not os.getenv("GITHUB_ACTIONS") or os.getenv("FORCE_POST") or os.getenv("GITHUB_EVENT_NAME") != "schedule":
+    if not os.getenv("GITHUB_ACTIONS") or os.getenv("FORCE_POST") or (os.getenv("GITHUB_EVENT_NAME") != "schedule" and not os.getenv("REEL_TIMER")):
         return
     import time
     from datetime import datetime, timedelta
