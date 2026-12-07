@@ -1,0 +1,94 @@
+# One-tap code update.
+# Actions -> "Update bot code" -> Run workflow -> paste the Google Drive link -> Run.
+# It downloads the update .zip from Google Drive and saves the code files into this repo.
+# (GitHub does not let this change files inside .github/workflows - those are uploaded by hand.)
+name: Update bot code
+
+on:
+  workflow_dispatch:
+    inputs:
+      link:
+        description: "Paste the Google Drive link of the update zip"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-code
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the update and copy the files
+        env:
+          LINK: ${{ inputs.link }}
+        run: |
+          python3 - <<'PY'
+          import io, os, re, sys, zipfile, urllib.request, pathlib, py_compile
+
+          link = os.environ["LINK"].strip()
+          m = (re.search(r"/d/([\w-]{20,})", link) or re.search(r"[?&]id=([\w-]{20,})", link)
+               or re.fullmatch(r"([\w-]{20,})", link))
+          if not m:
+              sys.exit("This is not a Google Drive file link.")
+          url = f"https://drive.usercontent.google.com/download?id={m.group(1)}&export=download&confirm=t"
+          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+          data = urllib.request.urlopen(req, timeout=120).read()
+          if not data.startswith(b"PK"):
+              sys.exit("Could not download the zip. Is the Drive file shared as 'Anyone with the link'?")
+
+          allowed = {".py", ".yaml", ".yml", ".json", ".txt", ".md", ".jpg", ".jpeg", ".png", ".html", ".ttf"}
+          root = pathlib.Path(".").resolve()
+          changed = []
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              for info in z.infolist():
+                  if info.is_dir():
+                      continue
+                  parts = pathlib.PurePosixPath(info.filename).parts
+                  # zip layout: <top folder>/<file>  (sub-folders such as workflow-file/ are skipped)
+                  if len(parts) != 2 or parts[1].startswith("."):
+                      continue
+                  name = parts[1]
+                  if pathlib.Path(name).suffix.lower() not in allowed:
+                      print("skip", name); continue
+                  dest = (root / name).resolve()
+                  if dest.parent != root:
+                      continue
+                  new = z.read(info)
+                  if dest.exists() and dest.read_bytes() == new:
+                      print("same   ", name); continue
+                  dest.write_bytes(new)
+                  changed.append(name)
+                  print("UPDATED", name)
+
+          for name in changed:                       # stop if any code file is broken
+              if name.endswith(".py"):
+                  py_compile.compile(name, doraise=True)
+          import shutil; shutil.rmtree("__pycache__", ignore_errors=True)
+
+          # a copy of post.yml that was uploaded to the wrong place (repo root) is removed
+          stray = root / "post.yml"
+          if stray.exists():
+              stray.unlink(); print("REMOVED stray post.yml from the main folder")
+          print(f"{len(changed)} file(s) updated")
+          PY
+
+      - name: Save the changes
+        run: |
+          git config user.name "quote-bot"
+          git config user.email "quote-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing new - everything was already up to date."
+          else
+            git commit -m "Update bot code (from Drive zip)"
+            git pull --rebase
+            git push
+            echo "Done - the new code is saved."
+          fi

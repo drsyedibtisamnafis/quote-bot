@@ -1,8 +1,8 @@
 name: Post quote Reel
 
 # GitHub's timer is often late, so it checks every 15 minutes.
-# Each check takes a few seconds; the Reel is posted only at the first
-# check after 7:30 AM and after 7:00 PM India time (once per slot).
+# Each check takes a few seconds. The ~60 s AI Reel takes 1-2.5 hours to make,
+# so making starts up to 2.5 h early and the Reel is posted at 7:30 AM / 7:00 PM India time.
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
@@ -23,7 +23,7 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 90          # the AI lip-sync is slow on GitHub's free computers
+    timeout-minutes: 330         # the 60 s AI lip-sync is slow on GitHub's free computers (+ waiting for post time)
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +33,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           POST_TIMES: "07:30,19:00"     # India time (IST)
           LATE_MINUTES: "150"           # still post if GitHub is up to 2.5 h late
+          EARLY_MINUTES: "150"          # start making the Reel up to 2.5 h before the post time
         run: |
           python3 - <<'PY'
           import json, os
@@ -47,10 +48,11 @@ jobs:
               except Exception:
                   last = None
               late = timedelta(minutes=int(os.environ["LATE_MINUTES"]))
+              early = timedelta(minutes=int(os.environ["EARLY_MINUTES"]))
               for t in os.environ["POST_TIMES"].split(","):
                   hh, mm = map(int, t.split(":"))
                   slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                  if slot <= now <= slot + late and (last is None or last < slot):
+                  if slot - early <= now <= slot + late and (last is None or last < slot - early):
                       go = True
           print(f"{now:%Y-%m-%d %H:%M} IST -> {'POST' if go else 'not posting time, skip'}")
           open(os.environ["GITHUB_OUTPUT"], "a").write(f"go={'true' if go else 'false'}\n")
