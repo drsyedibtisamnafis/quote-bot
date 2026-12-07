@@ -1,12 +1,19 @@
 name: Post quote Reel
 
-# GitHub's timer is often late, so it checks every 15 minutes.
-# Each check takes a few seconds. The ~60 s AI Reel takes 1-2.5 hours to make,
-# so making starts up to 2.5 h early and the Reel is posted at 7:30 AM / 7:00 PM India time.
+# Posts the Reel by itself every day at the times in config.yaml (schedule.post_times, India time).
+#
+# GitHub's own timer is unreliable (it can skip or be hours late), so this workflow keeps
+# itself alive like a relay: each run waits (max ~5.5 h), then starts the next run itself.
+# The run before a post time starts making the Reel 2.5 h early and posts exactly on time.
+# GitHub's timer below is only a backup that restarts the relay if it ever stops.
 on:
+  push:
+    paths: [".github/workflows/post.yml"]   # uploading this file starts the relay
+  repository_dispatch:
+    types: [chain]                          # the relay: each run starts the next one
   schedule:
-    - cron: "7,22,37,52 * * * *"
-  workflow_dispatch:           # "Run workflow" button = post right now
+    - cron: "7,22,37,52 * * * *"            # backup only
+  workflow_dispatch:                        # "Run workflow" button = post right now
     inputs:
       test:
         description: "Test only: make a Reel but do NOT post it"
@@ -15,46 +22,115 @@ on:
 
 permissions:
   contents: write
-
-concurrency:
-  group: quote-reel
-  cancel-in-progress: false
+  actions: read
 
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 330         # the 60 s AI lip-sync is slow on GitHub's free computers (+ waiting for post time)
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
-      - name: Is it posting time?
-        id: check
+      - name: Plan (post now, wait, or pass the relay on)
+        id: plan
         env:
           EVENT: ${{ github.event_name }}
-          POST_TIMES: "07:30,19:00"     # India time (IST)
-          LATE_MINUTES: "150"           # still post if GitHub is up to 2.5 h late
-          EARLY_MINUTES: "150"          # start making the Reel up to 2.5 h before the post time
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          PARENT: ${{ github.event.client_payload.parent }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, re, urllib.request
           from datetime import datetime, timedelta, timezone
           IST = timezone(timedelta(hours=5, minutes=30))
           now = datetime.now(IST)
-          go = os.environ["EVENT"] != "schedule"          # manual run: always post
-          if not go:
+          cfg = open("config.yaml", encoding="utf-8").read()
+          def num(key, default):
+              m = re.search(rf"^\s*{key}:\s*(\d+)", cfg, re.M)
+              return int(m.group(1)) if m else default
+          m = re.search(r"^\s*post_times:\s*\[([^\]]*)\]", cfg, re.M)
+          times = re.findall(r"(\d{1,2}):(\d{2})", m.group(1)) if m else [("7", "30"), ("19", "00")]
+          early = timedelta(minutes=num("make_minutes_before", 150))
+          late = timedelta(minutes=num("allow_late_minutes", 150))
+          try:
+              last = json.load(open("data/posted.json")).get("last_post_at")
+              last = datetime.fromisoformat(last).astimezone(IST) if last else None
+          except Exception:
+              last = None
+
+          # is another (older) run of this workflow already busy? then that one is the relay
+          others = []
+          try:
+              for st in ("in_progress", "queued", "waiting"):
+                  url = f"https://api.github.com/repos/{os.environ['REPO']}/actions/workflows/post.yml/runs?status={st}&per_page=50"
+                  req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                                                             "Accept": "application/vnd.github+json"})
+                  for r in json.load(urllib.request.urlopen(req, timeout=30)).get("workflow_runs", []):
+                      if r["id"] < int(os.environ["RUN_ID"]) and str(r["id"]) != os.environ.get("PARENT", ""):
+                          others.append(r["id"])
+          except Exception as e:
+              print("could not check other runs:", e)
+
+          # the next slot that still needs a post
+          slot = None
+          for day in (0, 1):
+              for hh, mm in sorted(times, key=lambda t: (int(t[0]), int(t[1]))):
+                  s = (now + timedelta(days=day)).replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+                  if now <= s + late and (last is None or last < s - early):
+                      slot = s; break
+              if slot: break
+          start = slot - early                     # when making must begin
+          left = (start - now).total_seconds() / 60
+
+          event = os.environ["EVENT"]
+          mode, wait, chain = "skip", 0, "false"
+          if event == "workflow_dispatch":
+              mode, chain = "make", ("false" if others else "true")
+          elif others:
+              mode = "skip"                        # the relay is already running
+          elif left <= 0:
+              mode, chain = "make", "true"
+          elif left <= 160:
+              mode, wait, chain = "make", int(left * 60), "true"
+          else:
+              mode, wait, chain = "relay", int(min(left - 150, 340) * 60), "true"
+          print(f"{now:%Y-%m-%d %H:%M} IST | next post {slot:%d %b %H:%M} | event={event} | "
+                f"mode={mode} wait={wait // 60} min | relay={'yes' if chain == 'true' else 'no'}"
+                + (f" | busy run(s): {others}" if others else ""))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"mode={mode}\nwait={wait}\nchain={chain}\nslot={slot.isoformat()}\n")
+          PY
+
+      - name: Wait
+        if: steps.plan.outputs.wait != '' && steps.plan.outputs.wait != '0'
+        run: |
+          echo "Waiting $(( ${{ steps.plan.outputs.wait }} / 60 )) minutes…"
+          sleep ${{ steps.plan.outputs.wait }}
+
+      - name: Still needed? (check the posting history again)
+        id: check
+        if: steps.plan.outputs.mode == 'make'
+        env:
+          SLOT: ${{ steps.plan.outputs.slot }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          git pull --rebase -q || true
+          python3 - <<'PY'
+          import json, os, re
+          from datetime import datetime, timedelta
+          go = True
+          if os.environ["EVENT"] != "workflow_dispatch":
+              cfg = open("config.yaml", encoding="utf-8").read()
+              m = re.search(r"^\s*make_minutes_before:\s*(\d+)", cfg, re.M)
+              early = timedelta(minutes=int(m.group(1)) if m else 150)
               try:
                   last = json.load(open("data/posted.json")).get("last_post_at")
-                  last = datetime.fromisoformat(last).astimezone(IST) if last else None
+                  if last and datetime.fromisoformat(last) >= datetime.fromisoformat(os.environ["SLOT"]) - early:
+                      go = False
+                      print("Already posted for this time - nothing to do.")
               except Exception:
-                  last = None
-              late = timedelta(minutes=int(os.environ["LATE_MINUTES"]))
-              early = timedelta(minutes=int(os.environ["EARLY_MINUTES"]))
-              for t in os.environ["POST_TIMES"].split(","):
-                  hh, mm = map(int, t.split(":"))
-                  slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                  if slot - early <= now <= slot + late and (last is None or last < slot - early):
-                      go = True
-          print(f"{now:%Y-%m-%d %H:%M} IST -> {'POST' if go else 'not posting time, skip'}")
+                  pass
           open(os.environ["GITHUB_OUTPUT"], "a").write(f"go={'true' if go else 'false'}\n")
           PY
 
@@ -101,6 +177,7 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           FORCE_POST: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+          REEL_TIMER: ${{ github.event_name != 'workflow_dispatch' && '1' || '' }}
         run: python main.py
 
       - name: Save posting history (no repeats)
@@ -121,3 +198,14 @@ jobs:
           path: downloads/reel.mp4
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Pass the relay on (start the next run)
+        if: always() && steps.plan.outputs.chain == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sS -f -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -d '{"event_type":"chain","client_payload":{"parent":"${{ github.run_id }}"}}' \
+            && echo "Next run started."
