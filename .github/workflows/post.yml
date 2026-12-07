@@ -6,7 +6,12 @@ name: Post quote Reel
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
-  workflow_dispatch: {}        # "Run workflow" button = post right now
+  workflow_dispatch:           # "Run workflow" button = post right now
+    inputs:
+      test:
+        description: "Test only: make a Reel but do NOT post it"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -18,7 +23,7 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90          # the AI lip-sync is slow on GitHub's free computers
     steps:
       - uses: actions/checkout@v4
 
@@ -59,10 +64,37 @@ jobs:
 
       - name: Install
         if: steps.check.outputs.go == 'true'
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          # free AI lip-sync (MuseTalk) needs these; CPU-only versions
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "diffusers>=0.30,<0.36" "transformers>=4.39,<4.57"
+
+      - name: Remember the AI models (download only once)
+        if: steps.check.outputs.go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/musetalk
+          key: musetalk-v15-1
+
+      - name: Download AI models if missing
+        if: steps.check.outputs.go == 'true'
+        run: python -c "import lipsync; lipsync.ensure_models()"
+
+      - name: Test Reel (not posted)
+        if: steps.check.outputs.go == 'true' && inputs.test
+        run: |
+          mkdir -p preview
+          set -o pipefail
+          python -u test_reel.py 2>&1 | tee preview/test_log.txt || true
+          git config user.name "quote-bot"
+          git config user.email "quote-bot@users.noreply.github.com"
+          git add -f preview/test_log.txt
+          [ -f preview/test_reel.mp4 ] && git add -f preview/test_reel.mp4
+          git commit -m "Test Reel preview" && git pull --rebase && git push
 
       - name: Make and post Reel
-        if: steps.check.outputs.go == 'true'
+        if: steps.check.outputs.go == 'true' && !inputs.test
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
@@ -70,7 +102,7 @@ jobs:
         run: python main.py
 
       - name: Save posting history (no repeats)
-        if: always() && steps.check.outputs.go == 'true'
+        if: always() && steps.check.outputs.go == 'true' && !inputs.test
         run: |
           git config user.name "quote-bot"
           git config user.email "quote-bot@users.noreply.github.com"
@@ -80,7 +112,7 @@ jobs:
           fi
 
       - name: Keep the Reel for 7 days
-        if: always() && steps.check.outputs.go == 'true'
+        if: always() && steps.check.outputs.go == 'true' && !inputs.test
         uses: actions/upload-artifact@v4
         with:
           name: reel
