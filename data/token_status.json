@@ -1,0 +1,15 @@
+{
+  "checked_at": "2026-12-07T23:31:25+00:00",
+  "type": "PAGE",
+  "is_valid": true,
+  "expires_at": "never",
+  "data_access_expires_at": "2027-03-01T19:08:39+00:00",
+  "days_left": 83,
+  "scopes": [
+    "pages_show_list",
+    "pages_read_engagement",
+    "pages_manage_posts",
+    "public_profile"
+  ],
+  "ok": true
+}
