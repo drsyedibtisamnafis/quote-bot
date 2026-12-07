@@ -469,6 +469,45 @@ LOWER_FACE = [132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 36
               425, 327, 2, 98, 205]
 
 
+class _LazyLips:
+    """dict-like: frame index -> lower-face patch (float32, face-box size), made on demand."""
+
+    def __init__(self, raw, idx_all, step, orig, mask, size):
+        import bisect
+        self.raw, self.size, self.step = raw, size, step
+        self.mw = mask[..., 0] > 0.5
+        self.omean = orig[self.mw].mean(0) if self.mw.any() else None
+        self.keys = set(idx_all)
+        self.done = sorted(raw)
+        self._bisect = bisect.bisect_left
+        self._last = (None, None)
+
+    def __contains__(self, i):
+        return i in self.keys
+
+    def _one(self, i):
+        g = np.asarray(Image.fromarray(self.raw[i]).resize(self.size, Image.LANCZOS)).astype(np.float32)
+        if self.omean is not None:
+            g += (self.omean - g[self.mw].mean(0)) * 0.9
+        return g
+
+    def __getitem__(self, i):
+        if self._last[0] == i:
+            return self._last[1]
+        if i in self.raw:
+            g = self._one(i)
+        else:   # skipped frame: soft blend of the two nearest AI frames
+            j = self._bisect(self.done, i)
+            a_, b_ = self.done[max(0, j - 1)], self.done[min(len(self.done) - 1, j)]
+            if b_ - a_ > self.step * 2 or a_ == b_:      # gap between two speech parts: nearest frame
+                g = self._one(a_ if i - a_ <= b_ - i else b_)
+            else:
+                u = (i - a_) / (b_ - a_)
+                g = self._one(a_) * (1 - u) + self._one(b_) * u
+        self._last = (i, g)
+        return g
+
+
 def _ai_mouth(rig, track, sr, acfg, log=print):
     """Run MuseTalk on the still face. Returns (patches[25fps], weights[25fps], box, mask) or None."""
     import time
@@ -503,7 +542,12 @@ def _ai_mouth(rig, track, sr, acfg, log=print):
         on[max(0, i - 3):i + 4] = True
     w = on.astype(np.float32)
     w = np.convolve(np.pad(w, 2, mode="edge"), np.ones(5) / 5, "valid")      # fade in/out
-    idx = [i for i in range(T) if w[i] > 0]
+    idx_all = [i for i in range(T) if w[i] > 0]
+    # long Reels: the AI draws every 2nd frame, the frames in between are blended (half the time)
+    step = max(1, int(acfg.get("ai_frame_step", 1)))
+    idx = idx_all[::step]
+    if idx_all and idx[-1] != idx_all[-1]:
+        idx.append(idx_all[-1])
     ref = mt.encode_ref(crop)
     batch = int(os.environ.get("MUSETALK_BATCH", acfg.get("ai_batch", 4)))
     budget = float(os.environ.get("AI_MAX_MINUTES", acfg.get("ai_max_minutes", 45))) * 60
@@ -524,16 +568,17 @@ def _ai_mouth(rig, track, sr, acfg, log=print):
             per = (time.time() - t1) / (done - first)
         if done - first >= 6 and per * (len(idx) - done) + (time.time() - t0) > budget:
             raise RuntimeError(f"too slow ({per:.1f}s per frame) - using the simple mouth instead")
-    # colour match + resize to the face box
-    orig = rig.img[box[1]:box[3], box[0]:box[2]]
-    mw = mask[..., 0] > 0.5
-    out = {}
-    for i, o in patches.items():
-        g = np.asarray(Image.fromarray(o).resize((bw, bh), Image.LANCZOS)).astype(np.float32)
-        if mw.any():
-            g += (orig[mw].mean(0) - g[mw].mean(0)) * 0.9
-        out[i] = g
-    log(f"   [lipsync] AI lips done: {len(idx)} frames in {(time.time() - t0) / 60:.1f} min")
+    # small 256px faces are kept; each one is resized + colour matched only when its frame is drawn
+    # (keeps memory low: a 60 s Reel has ~1100 lip frames)
+    out = _LazyLips(patches, idx_all, step, rig.img[box[1]:box[3], box[0]:box[2]], mask, (bw, bh))
+    del mt, chunks, ref              # free the AI models before the video is put together
+    try:
+        import gc, ctypes
+        gc.collect()
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+    log(f"   [lipsync] AI lips done: {len(idx)} AI frames ({len(idx_all)} with blends) in {(time.time() - t0) / 60:.1f} min")
     return out, w, box, mask
 
 # ---------------------------------------------------------------- natural (non-robotic) motion curves

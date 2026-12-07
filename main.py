@@ -20,6 +20,7 @@ import video_maker
 import reel_maker
 import backgrounds
 import seo_caption
+import talks
 import publishers
 import store
 
@@ -86,7 +87,9 @@ def _cloud_guard(cfg, db):
         except Exception:
             pass
     if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-        early = timedelta(minutes=float(sc.get("allow_early_minutes", 45)))
+        # the ~60 s AI Reel takes 1-2.5 hours to make, so making starts early
+        early = timedelta(minutes=float(sc.get("allow_early_minutes", 45)) +
+                          float(sc.get("make_minutes_before", 0)))
         late = timedelta(minutes=float(sc.get("allow_late_minutes", 150)))
         for t in sc.get("post_times", []):
             hh, mm = map(int, t.split(":"))
@@ -95,6 +98,27 @@ def _cloud_guard(cfg, db):
                 return ""
         return f"GitHub started this run at {now:%H:%M} — too far from the planned times {sc.get('post_times')}"
     return ""
+
+
+def _wait_for_post_time(cfg):
+    """Reel is ready early? Wait until the planned time (07:30 / 19:00) before posting."""
+    if not os.getenv("GITHUB_ACTIONS") or os.getenv("FORCE_POST") or os.getenv("GITHUB_EVENT_NAME") != "schedule":
+        return
+    import time
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    sc = cfg.get("schedule", {})
+    tz = ZoneInfo(sc.get("timezone", "Asia/Kolkata"))
+    now = datetime.now(tz)
+    lead = timedelta(minutes=float(sc.get("make_minutes_before", 0)) + 60)
+    for t in sc.get("post_times", []):
+        hh, mm = map(int, t.split(":"))
+        planned = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if now < planned <= now + lead:
+            secs = (planned - now).total_seconds()
+            print(f"   [wait] Reel is ready early — waiting {secs / 60:.0f} min until {t} to post")
+            time.sleep(secs)
+            return
 
 
 def run_once(cfg):
@@ -142,12 +166,17 @@ def run_once(cfg):
         if mode == "quotes" and cfg.get("reel", {}).get("enabled", True):
             try:
                 bg, credit, bg_key, bg_desc = backgrounds.get_background(cfg, db)  # never a repeated clip
+                talk = talks.get_talk(item["title"], item["excerpt"]) if cfg.get("reel", {}).get("talk", True) else None
+                if talk:
+                    print(f"   [talk] question: {talk['question']}")
                 reel, dur = reel_maker.make_reel(item["title"], item["excerpt"], bg,
-                                                 "downloads/reel.mp4", cfg.get("reel", {}))
+                                                 "downloads/reel.mp4", cfg.get("reel", {}), talk=talk)
                 print(f"   [reel] built {dur:.1f}s video")
                 # SEO caption + 5 hashtags related to the quote AND the background scene
                 caption, tags = seo_caption.build_caption(
-                    item["title"], item["excerpt"], bg_desc, [credit], cfg)
+                    item["title"], item["excerpt"], bg_desc, [credit], cfg,
+                    question=(talk or {}).get("question"))
+                _wait_for_post_time(cfg)
                 print(f"   [caption] hashtags: {' '.join(tags)}")
             except Exception as e:
                 print(f"   [reel] failed, skipping item: {e}")

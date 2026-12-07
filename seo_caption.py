@@ -138,12 +138,11 @@ SCENES = [
 NICHE_TAGS = ["#motivationalquotes", "#dailymotivation", "#quoteoftheday",
               "#inspirationalquotes", "#motivationdaily"]
 
+# Facebook lowers the reach of "Comment YES / Tag a friend / Share this" posts
+# (engagement bait), so only real questions and "save" are used.
 CTAS = [
-    "💬 Comment \"YES\" if you needed this today.",
     "📌 Save this for the days you need it.",
-    "🔁 Share this with someone who needs to hear it.",
-    "👇 Tag a friend who needs this reminder.",
-    "💬 Which word hit you the most? Tell me below.",
+    "💬 Which line hit you the most? I'd love to know why.",
 ]
 FOLLOWS = [
     "Follow for daily motivational quotes 🌿",
@@ -244,7 +243,7 @@ def _ai_lines(quote, author, topic_seo, scene, cfg):
 
 
 # ---------------------------------------------------------------- main entry
-def build_caption(quote, author, scene_desc="", credits=None, cfg=None):
+def build_caption(quote, author, scene_desc="", credits=None, cfg=None, question=None):
     cfg = cfg or {}
     ccfg = cfg.get("caption", {})
     rng = random.Random()
@@ -269,7 +268,7 @@ def build_caption(quote, author, scene_desc="", credits=None, cfg=None):
     brand = ccfg.get("brand_line", "").strip()
 
     parts = [hook, "", f"“{quote}”", f"— {author}", "", seo, "",
-             rng.choice(CTAS), brand or rng.choice(FOLLOWS)]
+             f"💬 {question}" if question else rng.choice(CTAS), brand or rng.choice(FOLLOWS)]
     for c in credits or []:
         if c:
             parts.append(c)

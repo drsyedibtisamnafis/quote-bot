@@ -35,15 +35,22 @@ reel:
   seconds_per_word: 0.38     # reveal speed (lower = faster)
   hold_seconds: 3.0          # how long the full quote stays at the end
   lead_in_seconds: 0.6       # background only, before the first word
-  max_seconds: 30
+  max_seconds: 90
   min_seconds: 12            # Reels are never shorter than this (Facebook pays only for 10s+)
+  talk: true                 # after the quote she explains it simply + asks viewers a personal question (~60 s Reel)
+  talk_font_max: 78          # text size of the explanation on screen
+  question_label: "YOUR TURN"
+  question_hint: "Tell me in the comments \u2193"
+  question_hint_spoken: "Comment below."   # Zoya says this at the very end
+  talk_end_hold: 2.8         # seconds the question stays on screen at the end
   music_dir: "music"         # drop free .mp3 tracks here (optional); else silent
   avatar:                    # Zoya's photo talks under the quote (lips, smile, eyebrows, blinks, head)
     enabled: true
     style: "photos"            # photos = real photos listed in avatar_faces.json | cartoon = drawn girl
     photo_order: "rotate"      # rotate = a different photo every Reel | random
     engine: "musetalk"         # musetalk = real AI lip-sync (slow on GitHub, ~15-30 min) | simple = quick photo warp
-    ai_max_minutes: 45         # if the AI would take longer than this, use the simple mouth instead
+    ai_frame_step: 2           # AI draws every 2nd lip frame, the rest are blended (half the time for 60 s Reels)
+    ai_max_minutes: 170        # if the AI would take longer than this, use the simple mouth instead
     open_frac: 0.15            # how wide the mouth opens on loud sounds
     head_motion: 1.0           # 0 = still head, 1 = natural nods and sway
     head_move: 1.0             # her head moves on its own (nods, tilts, small turns); 0 = off, 1.5 = livelier
@@ -96,6 +103,7 @@ schedule:
   min_hours_between_posts: 3   # cloud: never two posts closer than this
   allow_early_minutes: 45      # cloud: GitHub-timer runs only post from 45 min before…
   allow_late_minutes: 150      # …to 2.5 hours after a planned time (GitHub can be very late)
+  make_minutes_before: 150     # the ~60 s AI Reel takes 1-2.5 h to make: start early, post at the planned time
   # 07:30 IST = 9:00 PM New York / 6:00 PM California (US evening peak) + India morning commute
   # 19:00 IST = India evening prime time (7-10 PM)  + 8:30 AM New York (US morning scroll)
   # Want your original times instead? use: ["15:00", "18:00"]

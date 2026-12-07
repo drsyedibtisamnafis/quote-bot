@@ -82,6 +82,11 @@ def get_items(cfg, seen=None):
         print(f"   [quotes] could not read library: {e}")
         data = []
     random.shuffle(data)
+    try:   # quotes that have a written explanation + question come first
+        import talks
+        data.sort(key=lambda x: not talks.has_talk(x["q"]))
+    except Exception:
+        pass
     for x in data:
         it = _to_item(x["q"], x["a"])
         if it["id"] not in seen:

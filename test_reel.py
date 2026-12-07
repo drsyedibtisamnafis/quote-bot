@@ -13,6 +13,7 @@ import yaml
 import backgrounds
 import reel_maker
 import store
+import talks
 
 BASE = Path(__file__).resolve().parent
 os.chdir(BASE)
@@ -22,7 +23,10 @@ q = random.choice(json.load(open("quotes_library.json")))
 print(f"quote: {q['q']} — {q['a']}")
 tmp_db = store.PostedStore(os.path.join(tempfile.mkdtemp(), "test.json"))   # real history is untouched
 bg, credit, key, desc = backgrounds.get_background(cfg, tmp_db)
-out, dur = reel_maker.make_reel(q["q"], q["a"], bg, "downloads/test_reel.mp4", cfg.get("reel", {}))
+talk = talks.get_talk(q["q"], q["a"]) if cfg.get("reel", {}).get("talk", True) else None
+if talk:
+    print(f"question: {talk['question']}")
+out, dur = reel_maker.make_reel(q["q"], q["a"], bg, "downloads/test_reel.mp4", cfg.get("reel", {}), talk=talk)
 Path("preview").mkdir(exist_ok=True)
 shutil.copy(out, "preview/test_reel.mp4")
 print(f"TEST OK: {dur:.1f}s Reel made in {(time.time() - t0) / 60:.1f} min (not posted)")

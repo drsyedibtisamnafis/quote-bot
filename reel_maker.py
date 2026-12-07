@@ -38,10 +38,10 @@ def _font(size):
     return ImageFont.load_default()
 
 
-def _layout(words, max_w, max_h):
+def _layout(words, max_w, max_h, max_fs=104):
     """Pick the largest font where all words fit; return (font, size, lines-of-word-indexes)."""
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    for fs in range(104, 40, -4):
+    for fs in range(max_fs, 40, -4):
         f = _font(fs)
         space = probe.textlength(" ", font=f)
         lines, cur, cur_w = [], [], 0
@@ -169,6 +169,37 @@ def _watermark_layer(cfg):
         alpha = layer.getchannel("A").point(lambda v: int(v * opacity))
         layer.putalpha(alpha)
     return layer
+
+
+def _word_weights(words):
+    """How long each word takes to say (longer words + pauses after punctuation)."""
+    return [len(w.strip(".,;:!?\"'")) + 2 + (5 if w.rstrip("\"'")[-1:] in ".!?" else
+                                               2.5 if w.rstrip("\"'")[-1:] in ",;:" else 0)
+            for w in words]
+
+
+def _chunks(text, max_words=17):
+    """Split the explanation into screen-sized pieces (whole sentences where possible)."""
+    import re
+    out = []
+    for sent in re.split(r"(?<=[.!?])\s+", text.replace("\n", " ").strip()):
+        w = sent.split()
+        while len(w) > max_words:   # long sentence: cut after a comma near the middle, else in half
+            cut = next((i + 1 for i in range(len(w) // 2 - 3, len(w) // 2 + 4)
+                        if 0 < i < len(w) - 3 and w[i][-1:] in ",;:"), len(w) // 2)
+            out.append(w[:cut])
+            w = w[cut:]
+        if w:
+            out.append(w)
+    return out
+
+
+def _faded(img, alpha):
+    if alpha >= 255:
+        return img
+    r, g, b, a = img.split()
+    a = a.point(lambda v: v * alpha // 255)
+    return Image.merge("RGBA", (r, g, b, a))
 
 
 def _photo_mouth(src, level, acfg):
@@ -319,7 +350,9 @@ def _speak(texts, vcfg):
     return out, sr
 
 
-def make_reel(quote, author, background, output, cfg=None):
+def make_reel(quote, author, background, output, cfg=None, talk=None):
+    """talk = {"explain": "...", "question": "..."} -> after the quote she explains it in
+    simple words and asks the viewers a personal question (about 60 seconds in total)."""
     cfg = cfg or {}
     per_word = float(cfg.get("seconds_per_word", 0.38))
     hold = float(cfg.get("hold_seconds", 3.0))
@@ -366,7 +399,13 @@ def make_reel(quote, author, background, output, cfg=None):
     if vcfg.get("enabled", False):
         try:
             spoken_author = author.strip() if author and author.strip().lower() not in ("unknown", "anonymous") else ""
-            (q_snd, a_snd), sr = _speak([quote.replace("\n", " "), spoken_author], vcfg)
+            texts = [quote.replace("\n", " "), spoken_author]
+            if talk:
+                texts += [talk.get("explain", ""), talk.get("question", "")]
+                texts += [cfg.get("question_hint_spoken", "") or ""]   # e.g. "Comment below."
+            snds, sr = _speak(texts, vcfg)
+            q_snd, a_snd = snds[0], snds[1]
+            talk_snd = snds[2:] if talk else []
             voice_audio = (q_snd, a_snd, sr)
             print(f"   [voice] {vcfg.get('voice', 'af_heart')}: {len(q_snd) / sr:.1f}s")
         except Exception as e:
@@ -376,8 +415,7 @@ def make_reel(quote, author, background, output, cfg=None):
     if voice_audio:
         q_dur = len(voice_audio[0]) / voice_audio[2]
         # longer words take longer to say; the voice also pauses after . , ; etc.
-        weights = [len(w.strip(".,;:!?\"'")) + 2 + (5 if w.rstrip("\"'")[-1:] in ".!?" else 2.5 if w.rstrip("\"'")[-1:] in ",;:" else 0)
-                   for w in words]
+        weights = _word_weights(words)
         slots = [q_dur * w_ / sum(weights) for w_ in weights]
     else:
         slots = [per_word] * len(words)
@@ -397,13 +435,98 @@ def make_reel(quote, author, background, output, cfg=None):
     author_start = sum(d for _, d in frames)
     for a in (80, 160, 255):  # all words white, author fades in
         add(_render_stage(words, pos, font, fs, len(words), 0, author_txt, a, author_xy, afont), 0.08)
-    end_hold = hold
-    if voice_audio and voice_audio[1] is not None:
-        end_hold = max(hold, len(voice_audio[1]) / voice_audio[2] + 1.5)
-    # never shorter than min_seconds (Facebook only pays for Reels of 10s+)
-    so_far = sum(d for _, d in frames)
-    end_hold = max(end_hold, float(cfg.get("min_seconds", 12)) - so_far)
-    add(_render_stage(words, pos, font, fs, len(words), 0, author_txt, 255, author_xy, afont), end_hold)
+    talk_starts = []   # (seconds, samples) for the explanation + question voice
+    full_quote = _render_stage(words, pos, font, fs, len(words), 0, author_txt, 255, author_xy, afont)
+    if voice_audio and talk and talk_snd and talk_snd[0] is not None:
+        sr = voice_audio[2]
+        a_len = len(voice_audio[1]) / sr if voice_audio[1] is not None else 0
+        add(full_quote, max(1.4, a_len + 0.9))           # let the quote sink in
+        if avatar_on:
+            t_top, t_bot = 300, int(acfg.get("top_y", 1250)) - 40
+        else:
+            t_top, t_bot = 330, H - 420
+        for a in (190, 110, 40):                          # quote fades out
+            add(_faded(full_quote, a), 0.07)
+        gap = float(cfg.get("talk_gap_seconds", 0.45))
+        add(blank, gap)
+
+        def word_stages(ws, seg_slots, max_fs, top_pad=0, label=None, bot_pad=0):
+            room = t_bot - t_top - top_pad - bot_pad
+            f_, fs_, lines_ = _layout(ws, W - 180, room, max_fs=max_fs)
+            bh = len(lines_) * int(fs_ * 1.3)
+            ty = t_top + top_pad + max(0, (room - bh) // 2)
+            pos_, _ = _positions(ws, f_, fs_, lines_, ty)
+
+            def stage(k, alpha):
+                im = _render_stage(ws, pos_, f_, fs_, k, alpha, "", 0, (0, 0), afont)
+                if label:
+                    d = ImageDraw.Draw(im)
+                    lf = _font(48)
+                    lw = d.textlength(label, font=lf)
+                    d.text(((W - lw) / 2, ty - 110), label, font=lf, fill=(255, 214, 102, 255),
+                           stroke_width=3, stroke_fill=(0, 0, 0, 200))
+                return im
+            for k in range(len(ws)):
+                fdt = min(0.05, seg_slots[k] / 4)
+                for a in (110, 200):
+                    add(stage(k, a), fdt)
+                add(stage(k, 255), max(0.02, seg_slots[k] - 2 * fdt))
+            return stage(len(ws), 0)
+
+        # 1) explanation, a sentence at a time
+        e_snd = talk_snd[0]
+        e_dur = len(e_snd) / sr
+        pieces = _chunks(talk["explain"])
+        allw = [w for c in pieces for w in c]
+        ew = _word_weights(allw)
+        slots_e = [e_dur * x / sum(ew) for x in ew]
+        talk_starts.append((sum(d for _, d in frames), e_snd))
+        i = 0
+        for c in pieces:
+            last = word_stages(c, slots_e[i:i + len(c)], int(cfg.get("talk_font_max", 78)))
+            i += len(c)
+            add(last, 0.12)
+            for a in (150, 60):
+                add(_faded(last, a), 0.05)
+        add(blank, gap + 0.25)
+
+        # 2) the personal question for the comments
+        if len(talk_snd) > 1 and talk_snd[1] is not None:
+            q2 = talk["question"].split()
+            q_dur = len(talk_snd[1]) / sr
+            qw = _word_weights(q2)
+            talk_starts.append((sum(d for _, d in frames), talk_snd[1]))
+            last = word_stages(q2, [q_dur * x / sum(qw) for x in qw],
+                               int(cfg.get("talk_font_max", 78)) + 6, top_pad=120,
+                               label=cfg.get("question_label", "YOUR TURN"), bot_pad=90)
+            end_img = last.copy()
+            d = ImageDraw.Draw(end_img)
+            hint = cfg.get("question_hint", "Tell me in the comments \u2193")
+            hf = _font(46)
+            hw = d.textlength(hint, font=hf)
+            d.text(((W - hw) / 2, t_bot - 40), hint, font=hf, fill=(255, 255, 255, 235),
+                   stroke_width=3, stroke_fill=(0, 0, 0, 200))
+            hint_snd = talk_snd[2] if len(talk_snd) > 2 and talk_snd[2] is not None and len(talk_snd[2]) else None
+            if hint_snd is not None:
+                add(last, 0.25)                                 # tiny pause after the question
+                talk_starts.append((sum(d for _, d in frames), hint_snd))   # she says it as it appears
+            for a in (90, 170, 255):
+                add(Image.alpha_composite(last, _faded(end_img, a)), 0.08)
+            so_far = sum(d for _, d in frames)
+            hold_end = float(cfg.get("talk_end_hold", 2.8))
+            if hint_snd is not None:
+                hold_end = max(hold_end, len(hint_snd) / sr + 1.6)
+            add(end_img, max(hold_end, float(cfg.get("min_seconds", 12)) - so_far))
+        else:
+            add(full_quote, 2.0)
+    else:
+        end_hold = hold
+        if voice_audio and voice_audio[1] is not None:
+            end_hold = max(hold, len(voice_audio[1]) / voice_audio[2] + 1.5)
+        # never shorter than min_seconds (Facebook only pays for Reels of 10s+)
+        so_far = sum(d for _, d in frames)
+        end_hold = max(end_hold, float(cfg.get("min_seconds", 12)) - so_far)
+        add(full_quote, end_hold)
 
     duration = min(max_dur, sum(d for _, d in frames))
 
@@ -418,6 +541,9 @@ def make_reel(quote, author, background, output, cfg=None):
         if a_snd is not None:
             i1 = int(sr * (author_start + 0.1))
             track[i1:i1 + len(a_snd)] = a_snd[:max(0, len(track) - i1)]
+        for t0, snd in talk_starts:
+            i2 = int(sr * (t0 + 0.05))
+            track[i2:i2 + len(snd)] = snd[:max(0, len(track) - i2)]
         peak = float(np.abs(track).max() or 1.0)
         track = track / peak * 0.9
         voice_wav = tmp / "voice.wav"
