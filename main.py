@@ -305,4 +305,11 @@ def main():
 if __name__ == "__main__":
     import auto_update
     auto_update.check_and_restart()   # on GitHub: use the newest code from the Drive folder first
+    try:
+        import token_check            # daily Facebook-token health check (warns 14 days ahead)
+        _w = token_check.run()
+        if _w:
+            FAILURES.append(_w)
+    except Exception as _e:
+        print(f"[token] check skipped: {_e}")
     main()
