@@ -48,7 +48,10 @@ reel:
     enabled: true
     style: "photos"            # photos = real photos listed in avatar_faces.json | cartoon = drawn girl
     photo_order: "rotate"      # rotate = a different photo every Reel | random
+    human_motion: true         # v9: moves like a real speaker (brows/nods on stressed words, breath before phrases, glances, blinks at pauses)
     engine: "musetalk"         # musetalk = real AI lip-sync (slow on GitHub, ~15-30 min) | simple = quick photo warp
+    lip_match: true            # AI lips get the same fullness + colour as her real lips (no "fat when closed, thin when talking")
+    lip_match_strength: 0.85   # 0 = off, 1 = exactly her photo's lip thickness
     ai_frame_step: 2           # AI draws every 2nd lip frame, the rest are blended (half the time for 60 s Reels)
     ai_max_minutes: 170        # if the AI would take longer than this, use the simple mouth instead
     open_frac: 0.15            # how wide the mouth opens on loud sounds

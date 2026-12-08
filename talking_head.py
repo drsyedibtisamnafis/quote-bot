@@ -39,6 +39,7 @@ CHIN = {152: 0.92, 148: 0.88, 377: 0.88, 176: 0.8, 400: 0.8, 18: 0.95, 200: 0.93
         57: 0.45, 287: 0.45, 43: 0.6, 273: 0.6, 106: 0.75, 335: 0.75, 182: 0.85, 406: 0.85}
 CHEEKS = {205: 1.0, 425: 1.0, 50: 0.6, 280: 0.6, 207: 0.8, 427: 0.8, 216: 0.9, 436: 0.9}
 BROWS = [70, 63, 105, 66, 107, 46, 53, 52, 65, 55, 300, 293, 334, 296, 336, 276, 283, 282, 295, 285]
+BROW_INNER = {107, 55, 66, 65, 336, 285, 296, 295}
 EYE_A_UP = [33, 246, 161, 160, 159, 158, 157, 173, 133]
 EYE_A_LO = [33, 7, 163, 144, 145, 153, 154, 155, 133]
 EYE_B_UP = [263, 466, 388, 387, 386, 385, 384, 398, 362]
@@ -326,8 +327,12 @@ class FaceRig:
         return dict(box=box, pu=pu, pv=pv, top=top, bot=bot, edge=edge, skin=skin)
 
     # ------------------------------------------------------------ one frame
-    def frame(self, o, wid, smile, brow, blink, gx=0.0, gy=0.0):
-        img = self.img.copy()
+    def frame(self, o, wid, smile, brow, blink, gx=0.0, gy=0.0, brow2=None, concern=0.0, cheek=0.0, base=None):
+        """brow = eyebrow lift of side A (or both), brow2 = side B (faces are never perfectly symmetric),
+        concern = inner brows up (soft, caring face), cheek = cheeks lift (warm, real smile),
+        base = start image (e.g. with the AI lips already in it)."""
+        img = (self.img if base is None else base).copy()
+        brow2 = brow if brow2 is None else brow2
         eu, ev, fh = self.eu, self.ev, self.fh
         A = self.open_frac * fh * o
         Uup = 0.22 * A
@@ -341,7 +346,15 @@ class FaceRig:
         for i, sgn in CORNERS.items():
             out = (0.08 * wid * self.mouth_hw) + 0.04 * fh * smile
             corner[i] = vec(sgn * out, -0.05 * fh * smile + 0.12 * A)
-        cheek = {i: vec(0.0, -0.04 * fh * smile * w) for i, w in CHEEKS.items()}
+        cheek_amt = cheek
+        cheek = {i: vec(0.0, -(0.04 * smile + 0.03 * cheek_amt) * fh * w) for i, w in CHEEKS.items()}
+
+        def brow_vec(i):
+            k = BROWS.index(i)
+            b = brow if k < 10 else brow2
+            sgn = -1.0 if k < 10 else 1.0           # towards the middle of the face
+            inner = 1.0 if i in BROW_INNER else 0.0
+            return vec(-sgn * 0.010 * fh * concern * inner, -0.04 * fh * b - 0.032 * fh * concern * inner)
 
         dl = []
         for i in self.low_ids:
@@ -356,7 +369,7 @@ class FaceRig:
             elif i in CHIN:
                 dl.append(vec(0, A * CHIN[i]))
             elif i in BROWS:
-                dl.append(vec(0, -0.04 * fh * brow))
+                dl.append(brow_vec(i))
             else:
                 dl.append(vec(0, 0))
         du = []
@@ -370,13 +383,13 @@ class FaceRig:
             elif i in UP_OUT:
                 du.append(vec(0.06 * wid * s[i] * self.mouth_hw, -0.7 * Uup * prof[i]))
             elif i in BROWS:
-                du.append(vec(0, -0.04 * fh * brow))
+                du.append(brow_vec(i))
             elif i in CHIN:
                 du.append(vec(0, A * CHIN[i]))
             else:
                 du.append(vec(0, 0))
 
-        if o > 0.01 or abs(smile) > 0.01 or brow > 0.01 or abs(wid) > 0.01:
+        if o > 0.01 or abs(smile) > 0.01 or brow > 0.01 or brow2 > 0.01 or abs(wid) > 0.01 or concern > 0.01 or cheek_amt > 0.01:
             self._warp(img, self.f_low.eval(dl), self.f_up.eval(du), A, Uup)
         if self.irises and (abs(gx) > 0.003 or abs(gy) > 0.003):
             self._gaze(img, gx, gy)
@@ -469,12 +482,166 @@ LOWER_FACE = [132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 36
               425, 327, 2, 98, 205]
 
 
+class _LipFix:
+    """MuseTalk draws thinner, paler lips than her real photo, so the lips seemed to change size
+    between talking (AI) and pauses (photo). This measures her REAL lips once (thickness of the upper
+    and lower lip along the mouth + lip colour) and makes every AI frame's lips the same:
+    lips are found by colour, each lip is stretched outward (the opening between the lips is kept)
+    and the colour is matched. Plain numpy, works on the 256x256 AI face."""
+
+    def __init__(self, ref256, pts256, strength=0.85):
+        self.ok = False
+        self.strength = float(strength)
+        L = np.asarray(pts256, np.float64)
+        c1, c2 = L[61], L[291]
+        self.cx0, self.cx1 = float(min(c1[0], c2[0])), float(max(c1[0], c2[0]))
+        self.mw = self.cx1 - self.cx0
+        if self.mw < 20:
+            return
+        top = float(L[[0] + UP_OUT, 1].min())
+        bot = float(L[[17] + LO_OUT, 1].max())
+        self.roi = (int(max(0, self.cx0 - 0.3 * self.mw)), int(max(0, top - 0.45 * self.mw)),
+                    int(min(256, self.cx1 + 0.3 * self.mw)), int(min(256, bot + 0.5 * self.mw)))
+        self.ymid = float((L[13, 1] + L[14, 1]) / 2)
+        ref = np.asarray(ref256, np.float32)
+        m, x0, y0 = self._mask(ref)
+        # her real lip line (between the lips) from the face points
+        mu = np.concatenate([[L[78, 0]], L[UP_IN, 0], [L[308, 0]]])
+        mv = (np.concatenate([[L[78, 1]], L[UP_IN, 1], [L[308, 1]]]) + np.concatenate([[L[78, 1]], L[LO_IN, 1], [L[308, 1]]])) / 2
+        o = np.argsort(mu)
+        line = np.interp(np.arange(x0, x0 + m.shape[1]), mu[o], mv[o]) - y0
+        prof = self._profile(m, line)
+        if prof is None:
+            return
+        u, yt, yiu, yil, yb = prof
+        self.u = u
+        self.tu0 = np.maximum(0, yiu - yt)
+        self.tl0 = np.maximum(0, yb - yil)
+        lm = m > 0.5
+        self.col0 = ref[y0:y0 + m.shape[0], x0:x0 + m.shape[1]][lm].mean(0) if lm.sum() > 30 else None
+        self.ok = self.col0 is not None and self.tu0.max() > 2
+
+    def _mask(self, a):
+        x0, y0, x1, y1 = self.roi
+        reg = a[y0:y1, x0:x1]
+        r, g, b = reg[..., 0], reg[..., 1], reg[..., 2]
+        R = (r - g) / (r + g + b + 1) * 3
+        sk, lp = np.percentile(R, 30), np.percentile(R, 97)
+        m = np.clip((R - (sk + 0.5 * (lp - sk))) / (0.2 * (lp - sk) + 1e-6), 0, 1)
+        m *= (reg.mean(-1) > 60)                       # not the black hijab / dark mouth inside
+        # only near the mouth: an ellipse around it
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        cx = (self.cx0 + self.cx1) / 2
+        e = ((xx - cx) / (0.65 * self.mw)) ** 2 + ((yy - self.ymid) / (0.42 * self.mw)) ** 2
+        m *= np.clip((1.15 - e) / 0.15, 0, 1)
+        return m, x0, y0
+
+    def _profile(self, m, line=None):
+        """Per column: top of upper lip, inner edge of upper lip, inner edge of lower lip, bottom of lower lip."""
+        H, W = m.shape
+        lip = m > 0.5
+        cols = np.where(lip.sum(0) >= 3)[0]
+        if len(cols) < 10:
+            return None
+        xa, xb = cols.min(), cols.max()
+        n = xb - xa + 1
+        yt, yiu, yil, yb = (np.full(n, np.nan) for _ in range(4))
+        for k, x in enumerate(range(xa, xb + 1)):
+            ys = np.where(lip[:, x])[0]
+            if len(ys) < 2:
+                continue
+            t, bt = ys[0], ys[-1]
+            gap = np.where(~lip[t:bt + 1, x])[0]
+            if len(gap) >= 2:                          # mouth open: the gap between the lips
+                runs = np.split(gap, np.where(np.diff(gap) > 1)[0] + 1)
+                gr = max(runs, key=len)
+                a_, b_ = t + gr[0], t + gr[-1]
+            else:                                      # closed: lip line
+                if line is not None:
+                    a_ = b_ = float(np.clip(line[x], t, bt))
+                else:
+                    a_ = b_ = (t + bt) / 2
+            yt[k], yiu[k], yil[k], yb[k] = t, a_, b_, bt
+        ok = ~np.isnan(yt)
+        if ok.sum() < 8:
+            return None
+        xs = np.arange(n)
+        u = (xs + 0.5) / n
+        out = []
+        for arr in (yt, yiu, yil, yb):      # lip edges are smooth curves: robust polynomial fit
+            uu, vv = u[ok], arr[ok]
+            keep = np.ones(len(uu), bool)
+            for _ in range(3):
+                c = np.polyfit(uu[keep], vv[keep], 4)
+                res = np.abs(np.polyval(c, uu) - vv)
+                keep = res <= max(1.5, np.percentile(res, 80))
+            out.append(np.polyval(np.polyfit(uu[keep], vv[keep], 4), u))
+        # thickness never negative, inner edges in order
+        out[0] = np.minimum(out[0], out[1])
+        out[2] = np.maximum(out[2], out[1])
+        out[3] = np.maximum(out[3], out[2])
+        self._xa = xa
+        return [u] + out
+
+    def __call__(self, patch):
+        if not self.ok:
+            return patch
+        a = np.asarray(patch, np.float32)
+        m, x0, y0 = self._mask(a)
+        prof = self._profile(m)
+        if prof is None:
+            return patch
+        u, yt, yiu, yil, yb = prof
+        xa = self._xa
+        tu = np.maximum(0, yiu - yt)
+        tl = np.maximum(0, yb - yil)
+        s = self.strength
+        # target = her real lip thickness (only ever thicker, at most ~1.8x the AI lip)
+        tu_t = tu + s * np.clip(np.interp(u, self.u, self.tu0) - tu, 0, 0.8 * tu + 2)
+        tl_t = tl + s * np.clip(np.interp(u, self.u, self.tl0) - tl, 0, 0.5 * tl + 2)
+        H, W = m.shape
+        reg = a[y0:y0 + H, x0:x0 + W]
+        sy = np.tile(np.arange(H, dtype=np.float32)[:, None], (1, W))
+        ys = np.arange(H, dtype=np.float32)
+        for k in range(len(u)):
+            x = xa + k
+            ytp, ybp = yiu[k] - tu_t[k], yil[k] + tl_t[k]
+            mu_, ml_ = 2.0 * (yt[k] - ytp) + 5, 2.0 * (ybp - yb[k]) + 5
+            kd = [ytp - mu_, ytp, yiu[k], yil[k] + 1e-3, ybp, ybp + ml_]
+            ks = [ytp - mu_, yt[k], yiu[k], yil[k] + 1e-3, yb[k], ybp + ml_]
+            if not all(np.diff(kd) > 0):
+                continue
+            col = np.interp(ys, kd, ks)
+            sy[:, x] = np.where((ys > kd[0]) & (ys < kd[-1]), col, ys)
+        # fade the change out at the mouth corners (no seams)
+        d = sy - ys[:, None]
+        w = np.zeros(W, np.float32)
+        w[xa:xa + len(u)] = np.clip(np.minimum(u, 1 - u) / 0.12, 0, 1)
+        w = np.convolve(np.pad(w, 3, mode="edge"), np.ones(7) / 7, "valid")
+        d = d * w[None, :]
+        d = np.apply_along_axis(lambda c: np.convolve(np.pad(c, 2, mode="edge"), np.ones(5) / 5, "valid"), 1, d)
+        sx = np.tile(np.arange(W, dtype=np.float32)[None, :], (H, 1))
+        out = _sample(reg, sx, ys[:, None] + d)
+        # colour: AI lips are paler than hers -> move their colour to her real lip colour
+        m2 = _sample(m, sx, ys[:, None] + d)
+        lm = m2 > 0.5
+        if lm.sum() > 30:
+            delta = (self.col0 - out[lm].mean(0)) * 0.8 * s
+            mm = m2[..., None]
+            mm = (mm + np.roll(mm, 1, 0) + np.roll(mm, -1, 0) + np.roll(mm, 1, 1) + np.roll(mm, -1, 1)) / 5
+            out = out + delta[None, None, :] * mm
+        a = a.copy()
+        a[y0:y0 + H, x0:x0 + W] = np.clip(out, 0, 255)
+        return a
+
+
 class _LazyLips:
     """dict-like: frame index -> lower-face patch (float32, face-box size), made on demand."""
 
-    def __init__(self, raw, idx_all, step, orig, mask, size):
+    def __init__(self, raw, idx_all, step, orig, mask, size, fix=None):
         import bisect
         self.raw, self.size, self.step = raw, size, step
+        self.fix = fix
         self.mw = mask[..., 0] > 0.5
         self.omean = orig[self.mw].mean(0) if self.mw.any() else None
         self.keys = set(idx_all)
@@ -486,7 +653,13 @@ class _LazyLips:
         return i in self.keys
 
     def _one(self, i):
-        g = np.asarray(Image.fromarray(self.raw[i]).resize(self.size, Image.LANCZOS)).astype(np.float32)
+        r = self.raw[i]
+        if self.fix is not None:          # same lip size + colour as her real photo
+            try:
+                r = np.clip(self.fix(r), 0, 255).astype(np.uint8)
+            except Exception:
+                pass
+        g = np.asarray(Image.fromarray(r).resize(self.size, Image.LANCZOS)).astype(np.float32)
         if self.omean is not None:
             g += (self.omean - g[self.mw].mean(0)) * 0.9
         return g
@@ -570,7 +743,17 @@ def _ai_mouth(rig, track, sr, acfg, log=print):
             raise RuntimeError(f"too slow ({per:.1f}s per frame) - using the simple mouth instead")
     # small 256px faces are kept; each one is resized + colour matched only when its frame is drawn
     # (keeps memory low: a 60 s Reel has ~1100 lip frames)
-    out = _LazyLips(patches, idx_all, step, rig.img[box[1]:box[3], box[0]:box[2]], mask, (bw, bh))
+    fix = None
+    if acfg.get("lip_match", True):
+        try:
+            L256 = (P - np.array(box[:2], np.float64)) * np.array([256.0 / bw, 256.0 / bh])
+            fix = _LipFix(crop, L256, float(acfg.get("lip_match_strength", 0.85)))
+            log(f"   [lipsync] lip match: {'on' if fix.ok else 'off (lips not found)'}")
+            fix = fix if fix.ok else None
+        except Exception as e:
+            log(f"   [lipsync] lip match skipped: {e}")
+            fix = None
+    out = _LazyLips(patches, idx_all, step, rig.img[box[1]:box[3], box[0]:box[2]], mask, (bw, bh), fix)
     del mt, chunks, ref              # free the AI models before the video is put together
     try:
         import gc, ctypes
@@ -749,8 +932,9 @@ class HeadMover:
 
 
 # ---------------------------------------------------------------- main entry
-def render_frames(track, sr, acfg, out_dir, n_frames, fps=30, seed=None, face=None):
-    """Write out_dir/f00000.png ... (round talking badge, RGBA). Returns the ffmpeg frame pattern."""
+def render_frames(track, sr, acfg, out_dir, n_frames, fps=30, seed=None, face=None, script=None):
+    """Write out_dir/f00000.png ... (round talking badge, RGBA). Returns the ffmpeg frame pattern.
+    script = [dict(kind, t0, dur, text)] = what she says when (for meaning-based expressions)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -858,6 +1042,36 @@ def render_frames(track, sr, acfg, out_dir, n_frames, fps=30, seed=None, face=No
     jit = [_jitter(n_frames, fps, rng, a) for a in (0.25, 0.004, 0.0025)]
     cam = [_keys_curve(n_frames, fps, rng, (1.5, 3.5), lambda j: rng.gauss(0, 1.0)) for _ in range(3)]
 
+    # ---- v9 "human" motion: driven by her voice pitch, pauses and words (see speech_motion.py)
+    hum = None
+    brow2 = brow
+    concern = cheek = np.zeros(n_frames)
+    yaw_g = np.zeros(n_frames)
+    if acfg.get("human_motion", True) and n_voice > 1:
+        try:
+            import speech_motion
+            an = speech_motion.analyze(track[:int(n_frames / fps * sr)], sr)
+            hum = speech_motion.plan(an, n_frames, fps, rng, script, mood)
+            print(f"   [avatar] human motion: {len(an['phrases'])} phrases, {len(an['accents'])} stressed words")
+        except Exception as e:
+            print(f"   [avatar] human motion not used: {e}")
+            hum = None
+    if hum is not None:
+        brow, brow2 = hum["brow_l"], hum["brow_r"]
+        concern, cheek = hum["concern"], hum["cheek"]
+        blink = hum["blink"]
+        nod_env = np.zeros(n_frames)                     # nods now come from the stressed words
+        yaw_c = 0.55 * yaw_c + hum["yaw"] * turn         # head still turns right <-> left, now at phrase starts
+        yaw_g = hum["yaw_g"]                             # head follows a glance (eyes lead ~70 ms)
+        roll_c = 0.6 * roll_c
+        pitch_c = 0.6 * pitch_c
+        gaze_x, gaze_y = hum["gx"], hum["gy"]
+        breath = hum["breath"]
+        if ai:   # small warm smile while talking (only a hint, never over the AI lips' shape)
+            smile = np.where(t <= v_end, 0.6 * hum["smile_add"] * (0.5 + mood["smile_end"]), smile)
+        else:
+            smile = smile + 0.6 * hum["smile_add"] * (t <= v_end)
+
     prev = None
     for i in range(n_frames):
         yaw = hm * (float(yaw_c[i]) * (0.75 + 0.25 * float(life[i])) + float(jit[2][i]))
@@ -865,23 +1079,32 @@ def render_frames(track, sr, acfg, out_dir, n_frames, fps=30, seed=None, face=No
         ew = rig.irises[0]["ew"] if rig.irises else 1.0
         gx = float(gaze_x[i]) - 0.33 * 1.1 * yaw * rig.fh / max(ew, 1.0) if rig.irises else 0.0
         gy = float(gaze_y[i]) + 0.015 * float(nod_env[i])
-        key = (round(float(open_[i]), 3), round(float(wid[i]), 2), round(float(smile[i]), 3),
-               round(float(brow[i]), 3), round(float(blink[i]), 2), round(gx, 3), round(gy, 3))
-        img = prev[1] if prev and prev[0] == key else rig.frame(float(open_[i]), float(wid[i]),
-                                                               float(smile[i]), float(brow[i]), float(blink[i]),
-                                                               gx, gy)
-        prev = (key, img)
-        if ai:
+        yaw = yaw + hm * float(yaw_g[i])                # head following the eyes (no eye counter-move)
+        base, aj = None, None
+        if ai:   # AI lips go in first, then brows / cheeks / smile are shaped on top
             patches, wts, box, amask = ai
             j = min(int(i * 25 / fps + 0.5), len(wts) - 1)
             if j in patches and wts[j] > 0:
-                img = img.copy()
-                reg = img[box[1]:box[3], box[0]:box[2]]
+                aj = (j, round(float(wts[j]), 3))
+                base = rig.img.copy()
+                reg = base[box[1]:box[3], box[0]:box[2]]
                 a_ = amask * float(wts[j])
-                img[box[1]:box[3], box[0]:box[2]] = reg * (1 - a_) + patches[j] * a_
+                base[box[1]:box[3], box[0]:box[2]] = reg * (1 - a_) + patches[j] * a_
+        key = (round(float(open_[i]), 3), round(float(wid[i]), 2), round(float(smile[i]), 3),
+               round(float(brow[i]), 3), round(float(brow2[i]), 3), round(float(concern[i]), 3),
+               round(float(cheek[i]), 3), round(float(blink[i]), 2), round(gx, 3), round(gy, 3), aj)
+        img = prev[1] if prev and prev[0] == key else rig.frame(float(open_[i]), float(wid[i]),
+                                                               float(smile[i]), float(brow[i]), float(blink[i]),
+                                                               gx, gy, brow2=float(brow2[i]),
+                                                               concern=float(concern[i]),
+                                                               cheek=float(cheek[i]), base=base)
+        prev = (key, img)
         if mover is not None:
             roll = hm * (float(roll_c[i]) * float(life[i]) + float(jit[0][i]) + 0.45 * float(nod_env[i]) * tilt)
             nod = hm * (0.022 * float(nod_env[i]) + float(pitch_c[i]) + float(jit[1][i]) - 0.004 * float(talk[i]))
+            if hum is not None:
+                nod += hm * float(hum["nod"][i]) - 0.35 * float(breath[i])   # in-breath lifts the head a little
+                roll += hm * float(hum["roll"][i])
             img = mover.apply(np.asarray(img, np.float32), roll, nod, yaw,
                               body=(hm * float(body_x[i]), hm * float(body_y[i])), breath=float(breath[i]))
         mo_cam = mo * float(acfg.get("camera_sway", 0.35))
@@ -889,6 +1112,8 @@ def render_frames(track, sr, acfg, out_dir, n_frames, fps=30, seed=None, face=No
         dx = mo_cam * k * 2.5 * float(cam[1][i])
         dy = mo_cam * k * 1.8 * float(cam[2][i])
         sc = 1 + 0.004 * float(cam[0][i]) * mo_cam
+        if hum is not None:
+            sc *= 1 + 0.014 * hm * float(hum["lean"][i])       # leans in slightly on the key word
         fr = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
         fr = fr.rotate(ang, resample=Image.BICUBIC, center=rig.pivot, translate=(dx, dy))
         v = rig.vis / sc

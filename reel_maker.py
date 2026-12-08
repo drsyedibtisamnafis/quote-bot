@@ -554,8 +554,16 @@ def make_reel(quote, author, background, output, cfg=None, talk=None):
     if avatar_on and voice_wav and acfg.get("style", "cartoon") in ("photo", "photos"):
         try:   # real photo: one frame per video frame (lips, blinks, head motion)
             import talking_head
+            # what she says, and when (her face reacts to the meaning of the words)
+            script = [dict(kind="quote", t0=lead_in, dur=len(q_snd) / sr, text=quote.replace("\n", " "))]
+            if a_snd is not None:
+                script.append(dict(kind="author", t0=author_start + 0.1, dur=len(a_snd) / sr, text=author or ""))
+            talk_texts = [("explain", (talk or {}).get("explain", "")), ("question", (talk or {}).get("question", "")),
+                          ("hint", cfg.get("question_hint_spoken", "") or "")]
+            for (t0_, snd_), (kind_, txt_) in zip(talk_starts, talk_texts):
+                script.append(dict(kind=kind_, t0=t0_ + 0.05, dur=len(snd_) / sr, text=txt_))
             avatar_seq = talking_head.render_frames(track, sr, acfg, tmp / "avatar",
-                                                    n_frames=int(duration * 30) + 2, fps=30)
+                                                    n_frames=int(duration * 30) + 2, fps=30, script=script)
         except Exception as e:
             print(f"   [avatar] skipped: {e}")
             avatar_seq = None
