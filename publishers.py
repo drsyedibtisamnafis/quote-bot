@@ -95,6 +95,30 @@ def ig_create_media(ig_id, token, media_type, media_url, caption):
     return r.json()["id"]
 
 
+def ig_find_account(page_id, token):
+    """The Instagram professional account linked to the Facebook Page -> (id, username) or (None, None)."""
+    r = requests.get(f"{GRAPH}/{page_id}", params={"access_token": token,
+                     "fields": "instagram_business_account{id,username}"}, timeout=30)
+    _check(r)
+    acc = r.json().get("instagram_business_account") or {}
+    return acc.get("id"), acc.get("username")
+
+
+def ig_post_reel_file(ig_id, token, video_path, caption):
+    """Upload the Reel file straight to Instagram (no public web address needed) and publish it."""
+    r = requests.post(f"{GRAPH}/{ig_id}/media", params={"access_token": token},
+                      data={"media_type": "REELS", "upload_type": "resumable",
+                            "caption": caption[:2200], "share_to_feed": "true"}, timeout=60)
+    _check(r)
+    cid = r.json()["id"]
+    uri = r.json().get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{cid}"
+    data = Path(video_path).read_bytes()
+    up = requests.post(uri, headers={"Authorization": f"OAuth {token}", "offset": "0",
+                                     "file_size": str(len(data))}, data=data, timeout=600)
+    _check(up)
+    return ig_publish(ig_id, token, cid, timeout=900)
+
+
 def ig_wait_ready(ig_id, token, creation_id, timeout=300):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -111,8 +135,8 @@ def ig_wait_ready(ig_id, token, creation_id, timeout=300):
     raise TimeoutError("Instagram media was not ready in time")
 
 
-def ig_publish(ig_id, token, creation_id):
-    ig_wait_ready(ig_id, token, creation_id)
+def ig_publish(ig_id, token, creation_id, timeout=300):
+    ig_wait_ready(ig_id, token, creation_id, timeout)
     r = requests.post(f"{GRAPH}/{ig_id}/media_publish",
                       params={"access_token": token},
                       data={"creation_id": creation_id}, timeout=30)

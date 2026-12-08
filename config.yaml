@@ -119,7 +119,7 @@ content:
   fb_post_video: true          # post the Reel to your FB Page
   fb_as_reel: true             # publish on Facebook as a REEL (falls back to normal video)
   fb_post_link: false          # text-only FB post; off for quotes (video already has the caption)
-  ig_post_video: false         # OFF for now (Facebook only) — turn on after Instagram is linked
+  ig_post_video: auto          # auto = also post to the linked Instagram once the token allows it
 
 # Where generated media is exposed at a PUBLIC url (required by Instagram API,
 # which can only fetch media from a public URL — it cannot accept file uploads).

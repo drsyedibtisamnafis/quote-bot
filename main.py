@@ -125,7 +125,7 @@ def run_once(cfg):
     env = cfg["_env"]
     content = cfg["content"]
     need = ["FB_PAGE_ID", "FB_PAGE_ACCESS_TOKEN"] if (content.get("fb_post_video") or content.get("fb_post_link")) else []
-    if content.get("ig_post_video"):
+    if content.get("ig_post_video") is True and not env.get("FB_PAGE_ACCESS_TOKEN"):
         need += ["IG_USER_ID", "IG_ACCESS_TOKEN"]
     missing = [k for k in need if not env.get(k)]
     if missing:
@@ -204,16 +204,29 @@ def run_once(cfg):
                     print(f"   [FB] video failed: {e}")
                     FAILURES.append(f"facebook: {e}")
             if content.get("ig_post_video"):
-                try:
-                    url = publishers.get_public_url(reel, cfg)
-                    cid = publishers.ig_create_media(env["IG_USER_ID"], env["IG_ACCESS_TOKEN"],
-                                                     "REELS", url, caption[:2200])
-                    publishers.ig_publish(env["IG_USER_ID"], env["IG_ACCESS_TOKEN"], cid)
-                    print("   [IG] reel published")
-                    ok_any = True
-                except Exception as e:
-                    print(f"   [IG] failed: {e}")
-                    FAILURES.append(f"instagram: {e}")
+                # same Reel + caption to the Instagram account linked to the Page.
+                # "auto" = post there as soon as Instagram is linked and the token allows it.
+                ig_token = env.get("IG_ACCESS_TOKEN") or env.get("FB_PAGE_ACCESS_TOKEN")
+                ig_id = env.get("IG_USER_ID")
+                if not ig_id and ig_token and env.get("FB_PAGE_ID"):
+                    try:
+                        ig_id, ig_name = publishers.ig_find_account(env["FB_PAGE_ID"], ig_token)
+                        if ig_id:
+                            print(f"   [IG] linked account: @{ig_name}")
+                    except Exception as e:
+                        print(f"   [IG] can't see the linked Instagram yet ({e})")
+                if not ig_id:
+                    print("   [IG] not set up yet - skipping Instagram")
+                    if content.get("ig_post_video") is True:
+                        FAILURES.append("instagram: no linked Instagram account found")
+                else:
+                    try:
+                        res = publishers.ig_post_reel_file(ig_id, ig_token, reel, caption)
+                        print(f"   [IG] Reel published (id {res.get('id')})")
+                        ok_any = True
+                    except Exception as e:
+                        print(f"   [IG] failed: {e}")
+                        FAILURES.append(f"instagram: {e}")
             if not ok_any:
                 print("   Nothing was published — this quote/background will be tried again next time.")
                 continue
@@ -249,7 +262,7 @@ def run_once(cfg):
                 print(f"   [FB] link post failed: {e}")
 
         # ---------- Instagram (needs public media URL) ----------
-        if content.get("ig_post_video"):
+        if content.get("ig_post_video") and env.get("IG_USER_ID") and env.get("IG_ACCESS_TOKEN"):
             if not local_img and mode != "quotes":
                 print("   [IG] no image available, skipping")
             else:
