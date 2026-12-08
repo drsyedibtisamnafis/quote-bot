@@ -1,12 +1,13 @@
 {
-  "checked_at": "2026-12-07T23:31:25+00:00",
+  "checked_at": "2026-12-08T11:01:41+00:00",
   "type": "PAGE",
   "is_valid": true,
   "expires_at": "never",
-  "data_access_expires_at": "2027-03-01T19:08:39+00:00",
-  "days_left": 83,
+  "data_access_expires_at": "2027-03-08T08:20:59+00:00",
+  "days_left": 89,
   "scopes": [
     "pages_show_list",
+    "business_management",
     "pages_read_engagement",
     "pages_manage_posts",
     "public_profile"
