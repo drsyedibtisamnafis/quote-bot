@@ -1,16 +1,23 @@
 {
-  "checked_at": "2026-12-08T23:31:28+00:00",
+  "checked_at": "2026-12-09T11:01:25+00:00",
   "type": "PAGE",
   "is_valid": true,
   "expires_at": "never",
-  "data_access_expires_at": "2027-03-08T08:20:59+00:00",
+  "data_access_expires_at": "2027-03-09T02:42:41+00:00",
   "days_left": 89,
   "scopes": [
     "pages_show_list",
     "business_management",
+    "instagram_basic",
+    "instagram_content_publish",
     "pages_read_engagement",
     "pages_manage_posts",
     "public_profile"
+  ],
+  "missing_for_instagram_and_replies": [
+    "instagram_manage_comments",
+    "pages_manage_engagement",
+    "pages_read_user_content"
   ],
   "ok": true
 }
