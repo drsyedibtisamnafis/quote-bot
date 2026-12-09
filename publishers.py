@@ -124,24 +124,66 @@ def ig_wait_ready(ig_id, token, creation_id, timeout=300):
     while time.time() < deadline:
         r = requests.get(f"{GRAPH}/{creation_id}",
                          params={"access_token": token,
-                                 "fields": "status_code"}, timeout=30)
+                                 "fields": "status_code,status"}, timeout=30)
         _check(r)
         code = r.json().get("status_code", "")
         if code == "FINISHED":
             return True
         if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"IG media {creation_id} status: {code}")
+            raise RuntimeError(f"IG media status {code}: {r.json().get('status', '')}")
         time.sleep(5)
     raise TimeoutError("Instagram media was not ready in time")
 
 
 def ig_publish(ig_id, token, creation_id, timeout=300):
     ig_wait_ready(ig_id, token, creation_id, timeout)
-    r = requests.post(f"{GRAPH}/{ig_id}/media_publish",
-                      params={"access_token": token},
-                      data={"creation_id": creation_id}, timeout=30)
+    last = None
+    for attempt in range(4):              # "media not ready" right after FINISHED happens - try again
+        r = requests.post(f"{GRAPH}/{ig_id}/media_publish",
+                          params={"access_token": token},
+                          data={"creation_id": creation_id}, timeout=60)
+        try:
+            _check(r)
+            return r.json()
+        except RuntimeError as e:
+            last = e
+            time.sleep(20)
+    raise last
+
+
+def ig_post_video_url(ig_id, token, video_url, media_type="REELS", caption=""):
+    """Instagram fetches the video from a public web address (backup way)."""
+    data = {"media_type": media_type, "video_url": video_url}
+    if media_type == "REELS":
+        data.update({"caption": caption[:2200], "share_to_feed": "true"})
+    r = requests.post(f"{GRAPH}/{ig_id}/media", params={"access_token": token}, data=data, timeout=60)
     _check(r)
-    return r.json()
+    return ig_publish(ig_id, token, r.json()["id"], timeout=900)
+
+
+def host_on_github(path, name="reel.mp4"):
+    """Put the video on a public GitHub address for Instagram to fetch (only on GitHub Actions).
+    It goes to a separate branch 'media' that only ever holds the newest file, so the repo stays small."""
+    import subprocess
+    repo = os.getenv("GITHUB_REPOSITORY")
+    if not repo:
+        raise RuntimeError("not on GitHub")
+    g = lambda *a, inp=None: subprocess.run(["git", *a], input=inp, capture_output=True, text=True,
+                                            timeout=600, check=True).stdout.strip()
+    blob = g("hash-object", "-w", str(path))
+    tree = g("mktree", inp=f"100644 blob {blob}\t{name}\n")
+    commit = g("-c", "user.name=quote-bot", "-c", "user.email=quote-bot@users.noreply.github.com",
+               "commit-tree", tree, "-m", "media for Instagram")
+    g("push", "-f", "origin", f"{commit}:refs/heads/media")
+    url = f"https://raw.githubusercontent.com/{repo}/{commit}/{name}"
+    for _ in range(12):                    # wait until the file is really reachable
+        try:
+            if requests.head(url, timeout=20).status_code == 200:
+                break
+        except Exception:
+            pass
+        time.sleep(5)
+    return url
 
 
 # ----------------------------------------------------------------------

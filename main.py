@@ -105,7 +105,6 @@ def _wait_for_post_time(cfg, idle_work=None):
     The waiting time is used to answer comments (idle_work(minutes))."""
     if not os.getenv("GITHUB_ACTIONS") or os.getenv("FORCE_POST") or (os.getenv("GITHUB_EVENT_NAME") != "schedule" and not os.getenv("REEL_TIMER")):
         return
-    import time
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
     sc = cfg.get("schedule", {})
@@ -127,6 +126,12 @@ def _wait_for_post_time(cfg, idle_work=None):
             if left > 0:
                 time.sleep(left)
             return
+
+
+def _safe(e):
+    """error text for the saved report - without anything that looks like a token"""
+    import re
+    return re.sub(r"EA[A-Za-z0-9]{20,}", "[hidden]", str(e))[:300]
 
 
 def _job_minutes_left(cfg):
@@ -168,15 +173,20 @@ def _post_stories(cfg, env, db, story, fb_ok, ig_id, ig_token):
             res["facebook"] = "ok"
         except Exception as e:
             print(f"   [FB] Story failed: {e}")
-            res["facebook"] = str(e)[:200]
+            res["facebook"] = _safe(e)
     if sc.get("instagram", True) and ig_id:
         try:
-            r = publishers.ig_post_story_file(ig_id, ig_token, story)
+            try:
+                r = publishers.ig_post_story_file(ig_id, ig_token, story)
+            except Exception as e1:
+                print(f"   [IG] Story direct upload failed ({e1}) - trying the public link")
+                r = publishers.ig_post_video_url(ig_id, ig_token, publishers.host_on_github(story, "story.mp4"),
+                                                 "STORIES")
             print(f"   [IG] Story published (id {r.get('id')})")
             res["instagram"] = "ok"
         except Exception as e:
             print(f"   [IG] Story failed: {e}  (Instagram Stories need a BUSINESS account, not Creator)")
-            res["instagram"] = str(e)[:200]
+            res["instagram"] = _safe(e)
     db.data["last_story"] = res
     db.save()
 
@@ -252,6 +262,8 @@ def run_once(cfg):
                 continue
             ok_any = fb_ok = False
             ig_id = ig_token = None
+            from datetime import datetime as _dt
+            report = {"at": _dt.now().astimezone().isoformat(timespec="seconds")}
             if content.get("fb_post_video"):
                 try:
                     if content.get("fb_as_reel", True):
@@ -269,8 +281,10 @@ def run_once(cfg):
                                                        reel, item["title"][:90], caption)
                         print(f"   [FB] video posted (id {res.get('id')})")
                     ok_any = fb_ok = True
+                    report["facebook"] = "ok"
                 except Exception as e:
                     print(f"   [FB] video failed: {e}")
+                    report["facebook"] = _safe(e)
                     FAILURES.append(f"facebook: {e}")
             if content.get("ig_post_video"):
                 # same Reel + caption to the Instagram account linked to the Page.
@@ -284,19 +298,31 @@ def run_once(cfg):
                             print(f"   [IG] linked account: @{ig_name}")
                     except Exception as e:
                         print(f"   [IG] can't see the linked Instagram yet ({e})")
+                        report["instagram_lookup"] = _safe(e)
                 if not ig_id:
                     print("   [IG] not set up yet - skipping Instagram")
+                    report["instagram"] = "no linked Instagram account found"
                     if content.get("ig_post_video") is True:
                         FAILURES.append("instagram: no linked Instagram account found")
                 else:
                     try:
-                        res = publishers.ig_post_reel_file(ig_id, ig_token, reel, caption)
+                        try:
+                            res = publishers.ig_post_reel_file(ig_id, ig_token, reel, caption)
+                        except Exception as e1:
+                            print(f"   [IG] direct upload failed ({e1}) - trying the backup way (public link)")
+                            report["instagram_direct"] = _safe(e1)
+                            res = publishers.ig_post_video_url(ig_id, ig_token, publishers.host_on_github(reel),
+                                                               "REELS", caption)
                         print(f"   [IG] Reel published (id {res.get('id')})")
+                        report["instagram"] = "ok"
                         ok_any = True
                     except Exception as e:
                         print(f"   [IG] failed: {e}")
+                        report["instagram"] = _safe(e)
                         FAILURES.append(f"instagram: {e}")
                         ig_id = None
+            db.data["last_run"] = report      # saved to GitHub: shows what worked (never any token)
+            db.save()
             if not ok_any:
                 print("   Nothing was published — this quote/background will be tried again next time.")
                 continue
