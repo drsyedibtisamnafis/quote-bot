@@ -100,8 +100,9 @@ def _cloud_guard(cfg, db):
     return ""
 
 
-def _wait_for_post_time(cfg):
-    """Reel is ready early? Wait until the planned time (07:30 / 19:00) before posting."""
+def _wait_for_post_time(cfg, idle_work=None):
+    """Reel is ready early? Wait until the planned time (07:30 / 19:00) before posting.
+    The waiting time is used to answer comments (idle_work(minutes))."""
     if not os.getenv("GITHUB_ACTIONS") or os.getenv("FORCE_POST") or (os.getenv("GITHUB_EVENT_NAME") != "schedule" and not os.getenv("REEL_TIMER")):
         return
     import time
@@ -117,8 +118,67 @@ def _wait_for_post_time(cfg):
         if now < planned <= now + lead:
             secs = (planned - now).total_seconds()
             print(f"   [wait] Reel is ready early — waiting {secs / 60:.0f} min until {t} to post")
-            time.sleep(secs)
+            if idle_work and secs > 8 * 60:
+                try:
+                    idle_work((secs - 180) / 60)
+                except Exception as e:
+                    print(f"   [reply] skipped: {e}")
+            left = (planned - datetime.now(tz)).total_seconds()
+            if left > 0:
+                time.sleep(left)
             return
+
+
+def _job_minutes_left(cfg):
+    """GitHub stops a job after 355 min. The computer's uptime ~= how long this job has been running."""
+    if not os.getenv("GITHUB_ACTIONS"):
+        return 15
+    try:
+        up = float(open("/proc/uptime").read().split()[0]) / 60
+    except Exception:
+        return 0
+    return 355 - 15 - up              # keep 15 min for saving the history
+
+
+def _reply_comments(cfg, env, db, minutes, writer_box):
+    rc = cfg.get("replies") or {}
+    if not rc.get("enabled"):
+        return
+    minutes = min(minutes, _job_minutes_left(cfg), float(rc.get("max_minutes", 25)))
+    if minutes < 3:
+        return
+    import replier
+    if writer_box.get("w") is None:
+        writer_box["w"] = replier.Writer(rc.get("model_url"))
+    print(f"   [reply] answering comments (up to {minutes:.0f} min)")
+    replier.run(cfg, env, db, minutes, writer_box["w"])
+
+
+def _post_stories(cfg, env, db, story, fb_ok, ig_id, ig_token):
+    """Share the Reel that was just posted to the Facebook Page Story and the Instagram Story."""
+    sc = cfg.get("stories") or {}
+    if not story or not sc.get("enabled"):
+        return
+    from datetime import datetime
+    res = {"at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if sc.get("facebook", True) and fb_ok:
+        try:
+            r = publishers.fb_post_story(env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"], story)
+            print(f"   [FB] Story published (id {r.get('post_id') or r.get('id')})")
+            res["facebook"] = "ok"
+        except Exception as e:
+            print(f"   [FB] Story failed: {e}")
+            res["facebook"] = str(e)[:200]
+    if sc.get("instagram", True) and ig_id:
+        try:
+            r = publishers.ig_post_story_file(ig_id, ig_token, story)
+            print(f"   [IG] Story published (id {r.get('id')})")
+            res["instagram"] = "ok"
+        except Exception as e:
+            print(f"   [IG] Story failed: {e}  (Instagram Stories need a BUSINESS account, not Creator)")
+            res["instagram"] = str(e)[:200]
+    db.data["last_story"] = res
+    db.save()
 
 
 def run_once(cfg):
@@ -145,6 +205,7 @@ def run_once(cfg):
     print(f"Found {len(items)} item(s) on source.")
 
     posted_count = 0
+    writer_box = {}
     for item in items:
         if db.has(item["id"]):
             print(f"  skip (already posted): {item['title'][:50]}")
@@ -176,13 +237,21 @@ def run_once(cfg):
                 caption, tags = seo_caption.build_caption(
                     item["title"], item["excerpt"], bg_desc, [credit], cfg,
                     question=(talk or {}).get("question"))
-                _wait_for_post_time(cfg)
+                story = None
+                if (cfg.get("stories") or {}).get("enabled"):
+                    try:
+                        story, sdur, speed = publishers.make_story_copy(reel, "downloads/story.mp4")
+                        print(f"   [story] ready: {sdur:.1f}s" + (f" (plays {speed:.2f}x so it fits Stories' 60 s)" if speed > 1 else ""))
+                    except Exception as e:
+                        print(f"   [story] could not prepare: {e}")
+                _wait_for_post_time(cfg, lambda m: _reply_comments(cfg, env, db, m, writer_box))
                 print(f"   [caption] hashtags: {' '.join(tags)}")
             except Exception as e:
                 print(f"   [reel] failed, skipping item: {e}")
                 FAILURES.append(f"reel: {e}")
                 continue
-            ok_any = False
+            ok_any = fb_ok = False
+            ig_id = ig_token = None
             if content.get("fb_post_video"):
                 try:
                     if content.get("fb_as_reel", True):
@@ -199,7 +268,7 @@ def run_once(cfg):
                         res = publishers.fb_post_video(env["FB_PAGE_ID"], env["FB_PAGE_ACCESS_TOKEN"],
                                                        reel, item["title"][:90], caption)
                         print(f"   [FB] video posted (id {res.get('id')})")
-                    ok_any = True
+                    ok_any = fb_ok = True
                 except Exception as e:
                     print(f"   [FB] video failed: {e}")
                     FAILURES.append(f"facebook: {e}")
@@ -227,6 +296,7 @@ def run_once(cfg):
                     except Exception as e:
                         print(f"   [IG] failed: {e}")
                         FAILURES.append(f"instagram: {e}")
+                        ig_id = None
             if not ok_any:
                 print("   Nothing was published — this quote/background will be tried again next time.")
                 continue
@@ -236,6 +306,14 @@ def run_once(cfg):
             db.mark_background(bg_key)  # also saves posted.json
             backgrounds.cleanup_cache(cfg.get("background", {}).get("cache_dir", "downloads/backgrounds"))
             posted_count += 1
+            try:
+                _post_stories(cfg, env, db, story, fb_ok, ig_id, ig_token)
+            except Exception as e:
+                print(f"   [story] skipped: {e}")
+            try:
+                _reply_comments(cfg, env, db, 30, writer_box)   # answer comments after posting too
+            except Exception as e:
+                print(f"   [reply] skipped: {e}")
             continue
 
         # ---------- Facebook ----------

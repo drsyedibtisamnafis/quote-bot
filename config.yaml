@@ -124,6 +124,28 @@ content:
   fb_post_link: false          # text-only FB post; off for quotes (video already has the caption)
   ig_post_video: auto          # auto = also post to the linked Instagram once the token allows it
 
+# ---- Stories: the same Reel is also shared to the Facebook Page Story + Instagram Story ----
+stories:
+  enabled: true
+  facebook: true
+  instagram: true              # Instagram allows bot Stories only on a BUSINESS account (not Creator)
+  # Stories can be 60 s at most: a longer Reel plays a little faster in the Story (62 s -> 59 s). Nothing else changes.
+
+# ---- Zoya answers comments by herself (free AI on GitHub, no key, no cost) ----
+replies:
+  enabled: true
+  facebook: true
+  instagram: true
+  days_back: 7                 # answer comments on Reels from the last 7 days
+  posts_to_check: 14
+  max_per_run: 40              # at most 40 answers each time (twice a day)
+  max_per_person_per_post: 2
+  pause_seconds: [25, 60]      # wait between answers (looks human, avoids spam filters)
+  max_minutes: 25              # time limit per round (before and after each post)
+  # free AI model (Apache-2.0). Uncomment for a smaller/faster one:
+  # model_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+  # Needs the token permissions: pages_manage_engagement, pages_read_user_content, instagram_manage_comments
+
 # Where generated media is exposed at a PUBLIC url (required by Instagram API,
 # which can only fetch media from a public URL — it cannot accept file uploads).
 hosting:

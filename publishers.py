@@ -145,6 +145,73 @@ def ig_publish(ig_id, token, creation_id, timeout=300):
 
 
 # ----------------------------------------------------------------------
+# Stories (the same Reel, shared to the Facebook Page Story and the Instagram Story)
+# ----------------------------------------------------------------------
+STORY_MAX_SECONDS = 59.0      # Meta: a video Story can be 60 s at most (Facebook and Instagram)
+
+
+def make_story_copy(reel_path, out_path="downloads/story.mp4"):
+    """A fresh copy of the posted Reel for Stories (Meta does not accept the very same upload twice).
+    Nothing is added or removed. Only if the Reel is longer than 60 s, it plays a little faster
+    (e.g. 62 s -> 59 s = 5 % faster, voice pitch unchanged) because Stories stop at 60 s."""
+    import subprocess
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    probe = subprocess.run([ff, "-i", reel_path], capture_output=True, text=True).stderr
+    import re as _re
+    m = _re.search(r"Duration: (\d+):(\d+):([\d.]+)", probe)
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0
+    speed = max(1.0, dur / STORY_MAX_SECONDS) if dur else 1.0
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    cmd = [ff, "-y", "-i", reel_path]
+    if speed > 1.0:
+        cmd += ["-filter:v", f"setpts=PTS/{speed:.5f}", "-filter:a", f"atempo={speed:.5f}"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", "30",
+            "-g", "60", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart", out_path]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("story copy failed: " + r.stderr[-400:])
+    return out_path, dur / speed if dur else 0, speed
+
+
+def fb_post_story(page_id, token, video_path):
+    """Facebook Page video Story: start -> upload -> finish."""
+    r = _check(requests.post(f"{GRAPH}/{page_id}/video_stories",
+                             data={"upload_phase": "start", "access_token": token}, timeout=30))
+    video_id = r.json()["video_id"]
+    upload_url = r.json().get("upload_url") or f"https://rupload.facebook.com/video-upload/{GRAPH_VERSION}/{video_id}"
+    size = os.path.getsize(video_path)
+    with open(video_path, "rb") as f:
+        _check(requests.post(upload_url, data=f, timeout=300,
+                             headers={"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size)}))
+    last = None
+    for _ in range(4):                       # Facebook sometimes needs a moment after the upload
+        try:
+            r = _check(requests.post(f"{GRAPH}/{page_id}/video_stories",
+                                     data={"upload_phase": "finish", "video_id": video_id,
+                                           "access_token": token}, timeout=60))
+            return {"id": video_id, **r.json()}
+        except RuntimeError as e:
+            last = e
+            time.sleep(15)
+    raise last
+
+
+def ig_post_story_file(ig_id, token, video_path):
+    """Instagram video Story (needs an Instagram BUSINESS account). Same direct upload as the Reel."""
+    r = requests.post(f"{GRAPH}/{ig_id}/media", params={"access_token": token},
+                      data={"media_type": "STORIES", "upload_type": "resumable"}, timeout=60)
+    _check(r)
+    cid = r.json()["id"]
+    uri = r.json().get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{cid}"
+    data = Path(video_path).read_bytes()
+    _check(requests.post(uri, headers={"Authorization": f"OAuth {token}", "offset": "0",
+                                       "file_size": str(len(data))}, data=data, timeout=600))
+    return ig_publish(ig_id, token, cid, timeout=600)
+
+
+# ----------------------------------------------------------------------
 # Hosting helper: make a local file reachable at a public URL (IG needs this)
 # ----------------------------------------------------------------------
 def get_public_url(local_path, cfg):

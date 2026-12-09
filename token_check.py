@@ -55,6 +55,9 @@ def check():
         "days_left": days_left,
         "scopes": d.get("scopes", []),
     }
+    need = {"pages_manage_engagement", "pages_read_user_content", "instagram_manage_comments",
+            "instagram_basic", "instagram_content_publish"}
+    st["missing_for_instagram_and_replies"] = sorted(need - set(st["scopes"]))   # info only, never fails the run
     if not st["is_valid"]:
         st["ok"], st["problem"] = False, (d.get("error") or {}).get("message", "token is not valid")
     elif days_left is not None and days_left <= WARN_DAYS:
