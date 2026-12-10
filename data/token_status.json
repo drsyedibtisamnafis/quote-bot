@@ -1,23 +1,22 @@
 {
-  "checked_at": "2026-12-09T23:31:24+00:00",
-  "type": "PAGE",
+  "checked_at": "2026-12-10T11:01:29+00:00",
+  "type": "USER",
   "is_valid": true,
   "expires_at": "never",
-  "data_access_expires_at": "2027-03-09T02:42:41+00:00",
+  "data_access_expires_at": "2027-03-10T03:05:29+00:00",
   "days_left": 89,
   "scopes": [
     "pages_show_list",
     "business_management",
     "instagram_basic",
+    "instagram_manage_comments",
     "instagram_content_publish",
     "pages_read_engagement",
+    "pages_read_user_content",
     "pages_manage_posts",
+    "pages_manage_engagement",
     "public_profile"
   ],
-  "missing_for_instagram_and_replies": [
-    "instagram_manage_comments",
-    "pages_manage_engagement",
-    "pages_read_user_content"
-  ],
+  "missing_for_instagram_and_replies": [],
   "ok": true
 }
