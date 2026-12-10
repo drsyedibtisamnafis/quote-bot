@@ -29,9 +29,35 @@ FAILURES = []  # filled during a run; main() exits with an error code so cloud r
 load_dotenv(BASE / ".env")
 
 
+def _page_token(token, page_id):
+    """The GitHub secret may hold the Page key OR the never-expiring User key.
+    With a User key, Facebook is asked for the Page key here (so nobody has to copy it by hand)."""
+    if not token or not page_id:
+        return token
+    try:
+        import requests
+        g = f"https://graph.facebook.com/{os.getenv('GRAPH_API_VERSION', 'v27.0')}"
+        d = requests.get(f"{g}/debug_token", params={"input_token": token, "access_token": token},
+                         timeout=30).json().get("data", {})
+        if d.get("type") != "USER":
+            return token
+        pt = requests.get(f"{g}/{page_id}", params={"fields": "access_token", "access_token": token},
+                          timeout=30).json().get("access_token")
+        if pt:
+            print("[token] User key found - using the Page key made from it")
+            return pt
+        print("[token] User key found, but Facebook did not give a Page key - using it as it is")
+    except Exception as e:
+        print(f"[token] could not check the key type ({str(e)[:100]})")
+    return token
+
+
 def load_config():
     with open(BASE / "config.yaml") as f:
         cfg = yaml.safe_load(f)
+    if os.getenv("FB_PAGE_ACCESS_TOKEN") and not os.getenv("_PAGE_TOKEN_DONE"):
+        os.environ["FB_PAGE_ACCESS_TOKEN"] = _page_token(os.getenv("FB_PAGE_ACCESS_TOKEN"), os.getenv("FB_PAGE_ID"))
+        os.environ["_PAGE_TOKEN_DONE"] = "1"
     cfg["_env"] = {
         "FB_PAGE_ID": os.getenv("FB_PAGE_ID"),
         "FB_PAGE_ACCESS_TOKEN": os.getenv("FB_PAGE_ACCESS_TOKEN"),
