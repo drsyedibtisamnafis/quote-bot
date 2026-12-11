@@ -1,10 +1,10 @@
 {
-  "checked_at": "2026-12-10T23:31:15+00:00",
+  "checked_at": "2026-12-11T11:01:20+00:00",
   "type": "USER",
   "is_valid": true,
   "expires_at": "never",
   "data_access_expires_at": "2027-03-10T03:05:29+00:00",
-  "days_left": 89,
+  "days_left": 88,
   "scopes": [
     "pages_show_list",
     "business_management",
