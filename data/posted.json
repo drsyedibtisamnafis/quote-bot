@@ -40,7 +40,8 @@
     "1872f1c5952b3493",
     "7e5536ae3b4602ce",
     "6662389bcf32330a",
-    "de13057f55a50445"
+    "de13057f55a50445",
+    "ebb07d0a4277e704"
   ],
   "used_bg": [
     "mixkit:2716",
@@ -83,22 +84,23 @@
     "mixkit:32977",
     "mixkit:100198",
     "mixkit:28335",
-    "mixkit:48526"
+    "mixkit:48526",
+    "mixkit:52012"
   ],
-  "last_bg": "mixkit:48526",
-  "last_post_at": "2026-12-26T02:01:47+00:00",
+  "last_bg": "mixkit:52012",
+  "last_post_at": "2026-12-26T13:32:16+00:00",
   "replied": [
     "122118176649541611_1806730067287679",
     "122118497733541611_2255063578728318",
     "122119455465541611_4227619220869486"
   ],
   "last_story": {
-    "at": "2026-12-26T02:01:47+00:00",
+    "at": "2026-12-26T13:32:16+00:00",
     "facebook": "ok",
     "instagram": "ok"
   },
   "last_run": {
-    "at": "2026-12-26T02:00:00+00:00",
+    "at": "2026-12-26T13:30:00+00:00",
     "facebook": "ok",
     "instagram_direct": "Meta API error 400: None (code None, subcode None)",
     "instagram": "ok"
