@@ -129,8 +129,9 @@ class _Field:
         return (self.Phi @ np.asarray(disp, np.float32)).reshape(self.shape + (2,))
 
 
-def load_faces():
-    p = BASE / "avatar_faces.json"
+def load_faces(acfg=None):
+    """the photo list of this channel (config: avatar.faces_file, default avatar_faces.json)"""
+    p = BASE / ((acfg or {}).get("faces_file") or "avatar_faces.json")
     return json.loads(p.read_text()) if p.exists() else []
 
 
@@ -635,6 +636,81 @@ class _LipFix:
         return a
 
 
+class _LipWidth:
+    """MuseTalk draws her mouth NARROWER than in her real photo (about 75-80 % of the width), so the
+    lips looked smaller while she talks. This measures her real mouth width once and the AI mouth
+    width over ALL frames (median), then widens every AI frame with ONE fixed, smooth stretch
+    around the mouth. No colour masks and no per-frame guessing: nothing can smear or flicker."""
+
+    def __init__(self, ref256, pts256, patches, strength=1.0, max_scale=1.3, thick=1.0):
+        self.ok = False
+        L = np.asarray(pts256, np.float64)
+        self.cx = float((L[61, 0] + L[291, 0]) / 2)
+        self.mw = float(abs(L[291, 0] - L[61, 0]))
+        self.ymid = float((L[13, 1] + L[14, 1]) / 2)
+        if self.mw < 20:
+            return
+        w0 = self._width(np.asarray(ref256, np.float32))
+        keys = sorted(patches)
+        ws = [self._width(np.asarray(patches[k], np.float32)) for k in keys[::max(1, len(keys) // 300)]]
+        ws = np.array([w for w in ws if w == w and w > 0.3 * self.mw])
+        if w0 != w0 or len(ws) < 5:
+            return
+        self.ratio = float(w0 / np.median(ws))
+        sc = float(np.clip(self.ratio, 1.0, max_scale)) ** float(strength)
+        self.scale = sc
+        if sc < 1.02 and thick <= 1.0:
+            return
+        H = W = 256
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        a, b = 0.62 * self.mw, 1.05 * self.mw
+        dx = xx - self.cx
+        ax = np.abs(dx)
+        t = np.clip((ax - a) / (b - a), 0, 1)
+        t = t * t * (3 - 2 * t)                                   # smooth step
+        # inside the mouth: stretched by sc; outside: smoothly back to no change (always monotonic)
+        src = np.where(ax <= a, ax / sc, (a / sc) * (1 - t) + ax * t)
+        # vertical: full effect on the lips (and an open jaw), fading out above and below
+        dy = (yy - self.ymid) / self.mw
+        wy = np.clip((0.62 - np.abs(np.where(dy < 0, dy * 1.25, dy))) / 0.3, 0, 1)
+        wy = wy * wy * (3 - 2 * wy)
+        xs = self.cx + np.sign(dx) * src
+        self.xs = (xx + wy * (xs - xx)).astype(np.float32)
+        # fuller lips: a small fixed vertical stretch around the lip line (fades out like above)
+        th = float(thick)
+        wv = np.clip((0.42 - np.abs(np.where(dy < 0, dy * 1.4, dy))) / 0.22, 0, 1)
+        wv = wv * wv * (3 - 2 * wv) * (1 - t)
+        self.ys = (yy - wv * (yy - self.ymid) * (1 - 1 / th)).astype(np.float32) if th > 1.0 else yy
+        self.ok = True
+
+    def _width(self, a):
+        ya, yb = int(self.ymid - 0.06 * self.mw), int(self.ymid + 0.10 * self.mw)
+        xa, xb = int(max(0, self.cx - 0.75 * self.mw)), int(min(256, self.cx + 0.75 * self.mw))
+        reg = a[ya:yb, xa:xb]
+        r, g, b = reg[..., 0], reg[..., 1], reg[..., 2]
+        R = ((r - g) / (r + g + b + 1)).max(0)
+        R = np.convolve(R, np.ones(3) / 3, "same")
+        sk = np.median(np.r_[R[:8], R[-8:]])
+        pk = np.percentile(R, 95)
+        on = np.where(R > sk + 0.3 * (pk - sk))[0]
+        return float(on.max() - on.min()) if len(on) > 2 else float("nan")
+
+    def __call__(self, patch):
+        if not self.ok:
+            return patch
+        return _sample(np.asarray(patch, np.float32), self.xs, self.ys)
+
+
+class _Chain:
+    def __init__(self, *f):
+        self.f = [x for x in f if x is not None]
+
+    def __call__(self, p):
+        for f in self.f:
+            p = f(p)
+        return p
+
+
 class _LazyLips:
     """dict-like: frame index -> lower-face patch (float32, face-box size), made on demand."""
 
@@ -682,6 +758,9 @@ class _LazyLips:
 
 
 def _ai_mouth(rig, track, sr, acfg, log=print):
+    if os.environ.get("LIPTEST_CFG"):                    # test-only: override settings from env (JSON)
+        import json as _j
+        acfg = dict(acfg); acfg.update(_j.loads(os.environ["LIPTEST_CFG"]))
     """Run MuseTalk on the still face. Returns (patches[25fps], weights[25fps], box, mask) or None."""
     import time
     from PIL import ImageFilter
@@ -726,6 +805,12 @@ def _ai_mouth(rig, track, sr, acfg, log=print):
     budget = float(os.environ.get("AI_MAX_MINUTES", acfg.get("ai_max_minutes", 45))) * 60
     patches = {}
     t1 = time.time()
+    cache_f = os.environ.get("MUSETALK_CACHE")          # testing only: reuse AI lips between test renders
+    if cache_f and os.path.exists(cache_f):
+        z = np.load(cache_f)
+        patches = {int(k): z[k] for k in z.files}
+        idx = []
+        log(f"   [lipsync] {len(patches)} AI lip frames loaded from cache")
     for k in range(0, len(idx), batch):
         sel = idx[k:k + batch]
         outs = mt.generate(ref, chunks[sel], batch=len(sel), log=lambda *_: None)
@@ -743,6 +828,10 @@ def _ai_mouth(rig, track, sr, acfg, log=print):
             raise RuntimeError(f"too slow ({per:.1f}s per frame) - using the simple mouth instead")
     # small 256px faces are kept; each one is resized + colour matched only when its frame is drawn
     # (keeps memory low: a 60 s Reel has ~1100 lip frames)
+    if cache_f and not os.path.exists(cache_f):
+        np.savez(cache_f, **{str(k): v for k, v in patches.items()})
+    if os.environ.get("LIPTEST_DUMP"):                   # test-only: save the reference face for offline tests
+        np.savez(os.environ["LIPTEST_DUMP"], crop=crop, P=P, box=np.array(box))
     fix = None
     if acfg.get("lip_match", True):
         try:
@@ -753,6 +842,18 @@ def _ai_mouth(rig, track, sr, acfg, log=print):
         except Exception as e:
             log(f"   [lipsync] lip match skipped: {e}")
             fix = None
+    if acfg.get("lip_width", False):          # v3: AI mouth as wide as her real mouth
+        try:
+            L256 = (P - np.array(box[:2], np.float64)) * np.array([256.0 / bw, 256.0 / bh])
+            lw = _LipWidth(crop, L256, patches, float(acfg.get("lip_width_strength", 1.0)),
+                           float(acfg.get("lip_width_max", 1.3)), float(acfg.get("lip_thick", 1.0)))
+            if lw.ok:
+                log(f"   [lipsync] mouth width: AI mouth widened x{lw.scale:.2f} (measured {lw.ratio:.2f})")
+                fix = _Chain(lw, fix)
+            else:
+                log("   [lipsync] mouth width: no change needed")
+        except Exception as e:
+            log(f"   [lipsync] mouth width skipped: {e}")
     out = _LazyLips(patches, idx_all, step, rig.img[box[1]:box[3], box[0]:box[2]], mask, (bw, bh), fix)
     del mt, chunks, ref              # free the AI models before the video is put together
     try:
@@ -938,9 +1039,9 @@ def render_frames(track, sr, acfg, out_dir, n_frames, fps=30, seed=None, face=No
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
-    face = face or pick_photo(load_faces(), acfg)
+    face = face or pick_photo(load_faces(acfg), acfg)
     if face is None:
-        raise RuntimeError("avatar_faces.json missing")
+        raise RuntimeError(f"{acfg.get('faces_file') or 'avatar_faces.json'} missing")
     print(f"   [avatar] photo: {face['file']}")
     rig = FaceRig(face, acfg, backdrop=pick_backdrop(acfg, random.Random(seed if seed is not None else random.random())))
 
